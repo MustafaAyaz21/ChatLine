@@ -108,6 +108,7 @@ class WebRtcVoiceService {
     this.onRemoteCameraStreamsChanged,
     this.onStatsUpdated,
     this.onSpeakingPeersChanged,
+    this.onMicTestLevelChanged,
   }) : _iceServerService = iceServerService ?? IceServerService();
 
   final String roomCode;
@@ -131,6 +132,7 @@ class WebRtcVoiceService {
       onRemoteCameraStreamsChanged;
   final void Function(ConnectionStats stats)? onStatsUpdated;
   final void Function(Set<String> speakingPeerIds)? onSpeakingPeersChanged;
+  final void Function(double level)? onMicTestLevelChanged;
 
   final Map<String, _PeerSession> _sessions = {};
   final Map<String, double> _peerVolumes = {};
@@ -138,6 +140,14 @@ class WebRtcVoiceService {
   Future<void>? _initAudioFuture;
   Set<String> _speakingPeerIds = {};
   Timer? _speakingTimer;
+
+  // Yerel mikrofon testi (in-memory loopback — internet/Firebase kullanmaz).
+  RTCPeerConnection? _testSenderPc;
+  RTCPeerConnection? _testReceiverPc;
+  MediaStreamTrack? _testPlaybackTrack;
+  Timer? _testLevelTimer;
+  bool _isMicTesting = false;
+  double _micTestVolume = 1.0;
 
   MediaStream? _localAudioStream;
   MediaStreamTrack? _localAudioTrack;
@@ -168,6 +178,8 @@ class WebRtcVoiceService {
   VoiceConnectionState _aggregateState = VoiceConnectionState.idle;
   VoiceConnectionState get state => _aggregateState;
   bool get micEnabled => _micEnabled;
+  bool get isMicTesting => _isMicTesting;
+  double get micTestVolume => _micTestVolume;
   bool get deafened => _deafened;
   bool get noiseSuppression => _noiseSuppression;
   bool get echoCancellation => _echoCancellation;
@@ -381,6 +393,141 @@ class WebRtcVoiceService {
         } catch (_) {}
       }
     }
+  }
+
+  /// Yerel mikrofonu kendi kulaklığına anlık geri vererek test eder
+  /// (internet veya Firebase trafiği kullanmaz).
+  Future<bool> startMicTest() async {
+    if (_disposed || _isMicTesting) return _isMicTesting;
+
+    try {
+      await _initLocalAudio();
+      final audioTrack = _localAudioTrack;
+      final audioStream = _localAudioStream;
+      if (audioTrack == null || audioStream == null) {
+        throw StateError('Mikrofon ses izi alınamadı.');
+      }
+
+      final wasEnabled = audioTrack.enabled;
+      audioTrack.enabled = true;
+
+      final loopbackConfig = <String, dynamic>{
+        'iceServers': const [],
+        'sdpSemantics': 'unified-plan',
+      };
+      final senderPc = await createPeerConnection(loopbackConfig);
+      final receiverPc = await createPeerConnection(loopbackConfig);
+      _testSenderPc = senderPc;
+      _testReceiverPc = receiverPc;
+
+      senderPc.onIceCandidate = (candidate) {
+        if (candidate.candidate != null) {
+          unawaited(receiverPc.addCandidate(candidate).catchError((_) {}));
+        }
+      };
+      receiverPc.onIceCandidate = (candidate) {
+        if (candidate.candidate != null) {
+          unawaited(senderPc.addCandidate(candidate).catchError((_) {}));
+        }
+      };
+      receiverPc.onTrack = (event) {
+        if (event.track.kind == 'audio') {
+          _testPlaybackTrack = event.track;
+          unawaited(
+            Helper.setVolume(_micTestVolume, event.track).catchError((_) {}),
+          );
+        }
+      };
+
+      await senderPc.addTrack(audioTrack, audioStream);
+
+      final offer = await senderPc.createOffer({
+        'offerToReceiveAudio': false,
+        'offerToReceiveVideo': false,
+      });
+      await senderPc.setLocalDescription(offer);
+      await receiverPc.setRemoteDescription(offer);
+
+      final answer = await receiverPc.createAnswer({
+        'offerToReceiveAudio': true,
+        'offerToReceiveVideo': false,
+      });
+      await receiverPc.setLocalDescription(answer);
+      await senderPc.setRemoteDescription(answer);
+
+      _isMicTesting = true;
+      _micEnabled = wasEnabled ? _micEnabled : true;
+
+      _testLevelTimer?.cancel();
+      _testLevelTimer = Timer.periodic(
+        const Duration(milliseconds: 120),
+        (_) => unawaited(_pollMicTestLevel()),
+      );
+
+      return true;
+    } catch (e) {
+      await stopMicTest();
+      onError?.call('Mikrofon testi başlatılamadı: $e');
+      return false;
+    }
+  }
+
+  /// Mikrofon testi dinleme ses seviyesini ayarlar (`0.0` – `2.0`).
+  Future<void> setMicTestVolume(double volume) async {
+    final clamped = volume.clamp(0.0, 2.0);
+    _micTestVolume = clamped;
+    final track = _testPlaybackTrack;
+    if (track != null) {
+      try {
+        await Helper.setVolume(clamped, track);
+      } catch (_) {}
+    }
+  }
+
+  /// Aktif mikrofon testini durdurur.
+  Future<void> stopMicTest() async {
+    _testLevelTimer?.cancel();
+    _testLevelTimer = null;
+    _isMicTesting = false;
+    _testPlaybackTrack = null;
+
+    final sPc = _testSenderPc;
+    final rPc = _testReceiverPc;
+    _testSenderPc = null;
+    _testReceiverPc = null;
+
+    if (sPc != null) {
+      try {
+        await sPc.close();
+      } catch (_) {}
+    }
+    if (rPc != null) {
+      try {
+        await rPc.close();
+      } catch (_) {}
+    }
+
+    onMicTestLevelChanged?.call(0.0);
+  }
+
+  Future<void> _pollMicTestLevel() async {
+    final pc = _testSenderPc;
+    if (!_isMicTesting || pc == null || _disposed) return;
+
+    try {
+      final reports = await pc.getStats();
+      double level = 0.0;
+      for (final report in reports) {
+        if (report.type == 'media-source' && report.values['kind'] == 'audio') {
+          final v = _asDouble(report.values['audioLevel']) ?? 0.0;
+          if (v > level) level = v;
+        }
+      }
+      if (!_disposed && _isMicTesting) {
+        // Görsel çubuğun net tepki vermesi için hafif ölçekle (0.0 – 1.0).
+        onMicTestLevelChanged?.call((level * 3.2).clamp(0.0, 1.0));
+      }
+    } catch (_) {}
   }
 
   /// Yerel mikrofonu önceden hazırlar (karşı taraf odaya katılmadan önce).
@@ -1853,6 +2000,7 @@ class WebRtcVoiceService {
 
     _stopStatsPolling();
     _stopSpeakingPolling();
+    await stopMicTest();
 
     _camEnabled = false;
     final camStream = _localCameraStream;

@@ -178,6 +178,9 @@ class _RoomScreenState extends State<RoomScreen>
   String? _selectedAudioOutputId;
   List<MediaDeviceInfo> _videoInputs = const [];
   String? _selectedVideoInputId;
+  bool _isMicTesting = false;
+  double _micTestLevel = 0.0;
+  double _micTestVolume = 1.0;
   String? _currentVersion;
   UpdateInfo? _availableUpdate;
 
@@ -303,6 +306,10 @@ class _RoomScreenState extends State<RoomScreen>
       onSpeakingPeersChanged: (speakingIds) {
         if (!mounted) return;
         setState(() => _speakingPeerIds = speakingIds);
+      },
+      onMicTestLevelChanged: (level) {
+        if (!mounted) return;
+        setState(() => _micTestLevel = level);
       },
     );
 
@@ -1498,11 +1505,43 @@ class _RoomScreenState extends State<RoomScreen>
 
   void _toggleDrawer(_OpenDrawer drawer) {
     final opening = _openDrawer == drawer ? _OpenDrawer.none : drawer;
+    if (_openDrawer == _OpenDrawer.settings &&
+        opening != _OpenDrawer.settings &&
+        _isMicTesting) {
+      setState(() {
+        _isMicTesting = false;
+        _micTestLevel = 0.0;
+      });
+      unawaited(_voiceService.stopMicTest());
+    }
     setState(() => _openDrawer = opening);
     if (opening == _OpenDrawer.settings) {
       unawaited(_loadMediaDevices());
     }
     _resetAutoHideTimer();
+  }
+
+  Future<void> _toggleMicTest() async {
+    if (_isMicTesting) {
+      await _voiceService.stopMicTest();
+      if (mounted) {
+        setState(() {
+          _isMicTesting = false;
+          _micTestLevel = 0.0;
+        });
+      }
+      return;
+    }
+
+    if (!_micPermissionGranted) {
+      await _ensureMicrophonePermission();
+      if (!_micPermissionGranted) return;
+    }
+
+    final ok = await _voiceService.startMicTest();
+    if (mounted) {
+      setState(() => _isMicTesting = ok);
+    }
   }
 
   Future<void> _sendChatMessage() async {
@@ -3478,6 +3517,121 @@ class _RoomScreenState extends State<RoomScreen>
             target: _KeybindTarget.ptt,
           ),
         ],
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: ChatLineColors.surfaceHover,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: _isMicTesting
+                  ? ChatLineColors.orange.withValues(alpha: 0.6)
+                  : ChatLineColors.border,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'MİKROFON TESTİ',
+                      style: TextStyle(
+                        color: ChatLineColors.textMuted,
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.6,
+                      ),
+                    ),
+                  ),
+                  ElevatedButton.icon(
+                    onPressed: () => unawaited(_toggleMicTest()),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: _isMicTesting
+                          ? ChatLineColors.danger
+                          : ChatLineColors.orange,
+                      foregroundColor: _isMicTesting
+                          ? Colors.white
+                          : ChatLineColors.onOrange,
+                      elevation: 0,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 7,
+                      ),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                    ),
+                    icon: Icon(
+                      _isMicTesting ? Icons.stop_rounded : Icons.hearing_rounded,
+                      size: 16,
+                    ),
+                    label: Text(
+                      _isMicTesting ? 'Durdur' : 'Sesini Test Et',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: LinearProgressIndicator(
+                  value: _isMicTesting ? _micTestLevel : 0,
+                  minHeight: 8,
+                  backgroundColor: ChatLineColors.bgDarkest,
+                  color: _micTestLevel > 0.75
+                      ? ChatLineColors.danger
+                      : ChatLineColors.orange,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'Test Dinleme Seviyesi',
+                    style: TextStyle(
+                      color: ChatLineColors.textMuted,
+                      fontSize: 11.5,
+                    ),
+                  ),
+                  Text(
+                    '%${(_micTestVolume * 100).round()}',
+                    style: const TextStyle(
+                      color: ChatLineColors.orangeSoft,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              Slider(
+                min: 0,
+                max: 2,
+                value: _micTestVolume,
+                activeColor: ChatLineColors.orangeSoft,
+                inactiveColor: ChatLineColors.border,
+                onChanged: (v) {
+                  setState(() => _micTestVolume = v);
+                  unawaited(_voiceService.setMicTestVolume(v));
+                },
+              ),
+              const Text(
+                'Konuşarak kendi sesini anlık duyabilirsin. Giriş kazancını (boost) Windows Ses Ayarları belirler; karşı taraf da sağ tıklayarak sesini %500\'e kadar yükseltebilir.',
+                style: TextStyle(
+                  color: ChatLineColors.textMuted,
+                  fontSize: 10.5,
+                  height: 1.35,
+                ),
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 12),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
