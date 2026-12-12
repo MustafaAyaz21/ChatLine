@@ -519,7 +519,7 @@ class WebRtcVoiceService {
         'audio': {
           'echoCancellation': _echoCancellation,
           'noiseSuppression': _noiseSuppression,
-          'autoGainControl': false,
+          'autoGainControl': true,
           'channelCount': 1,
           if (_selectedMicDeviceId != null && _selectedMicDeviceId!.isNotEmpty)
             'deviceId': {'exact': _selectedMicDeviceId},
@@ -579,7 +579,7 @@ class WebRtcVoiceService {
           'deviceId': {'exact': deviceId},
           'echoCancellation': _echoCancellation,
           'noiseSuppression': _noiseSuppression,
-          'autoGainControl': false,
+          'autoGainControl': true,
           'channelCount': 1,
         },
         'video': false,
@@ -970,7 +970,7 @@ class WebRtcVoiceService {
     final baseAudio = <String, dynamic>{
       'echoCancellation': _echoCancellation,
       'noiseSuppression': _noiseSuppression,
-      'autoGainControl': false,
+      'autoGainControl': true,
       'channelCount': 1,
     };
 
@@ -1633,7 +1633,7 @@ class WebRtcVoiceService {
     final targetParams = <String, String>{
       'minptime': '10',
       'useinbandfec': '1',
-      'usedtx': '1',
+      'usedtx': '0',
       'stereo': '0',
       'maxaveragebitrate': '$clampedBitrate',
     };

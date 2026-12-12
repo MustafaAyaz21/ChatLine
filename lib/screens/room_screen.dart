@@ -30,6 +30,8 @@ enum _CameraCrop { left, center, right }
 
 enum _OpenDrawer { none, chat, music, history, settings }
 
+enum _KeybindTarget { none, ptt, mic, deafen, camera }
+
 class _Participant {
   final String peerId;
   final String name;
@@ -108,6 +110,12 @@ class _RoomScreenState extends State<RoomScreen>
   static const String _prefPttEnabledKey = 'chatline_ptt_enabled';
   static const String _prefPttKeyIdKey = 'chatline_ptt_key_id';
   static const String _prefPttKeyLabelKey = 'chatline_ptt_key_label';
+  static const String _prefMicKeyIdKey = 'chatline_mic_key_id';
+  static const String _prefMicKeyLabelKey = 'chatline_mic_key_label';
+  static const String _prefDeafenKeyIdKey = 'chatline_deafen_key_id';
+  static const String _prefDeafenKeyLabelKey = 'chatline_deafen_key_label';
+  static const String _prefCamKeyIdKey = 'chatline_cam_key_id';
+  static const String _prefCamKeyLabelKey = 'chatline_cam_key_label';
   static const String _prefNoiseKey = 'chatline_noise_suppression';
   static const String _prefEchoKey = 'chatline_echo_cancellation';
 
@@ -183,9 +191,15 @@ class _RoomScreenState extends State<RoomScreen>
   bool _noiseSuppression = true;
   bool _echoCancellation = true;
   bool _pttEnabled = false;
-  bool _isBindingPttKey = false;
+  _KeybindTarget _bindingTarget = _KeybindTarget.none;
   int _pttKeyId = LogicalKeyboardKey.keyV.keyId;
   String _pttKeyLabel = 'V';
+  int _micKeyId = LogicalKeyboardKey.keyM.keyId;
+  String _micKeyLabel = 'M';
+  int _deafenKeyId = LogicalKeyboardKey.keyD.keyId;
+  String _deafenKeyLabel = 'D';
+  int _camKeyId = LogicalKeyboardKey.keyC.keyId;
+  String _camKeyLabel = 'C';
   bool _camEnabled = false;
   bool _screenShareEnabled = false;
   bool _watchPartyEnabled = false;
@@ -421,6 +435,12 @@ class _RoomScreenState extends State<RoomScreen>
     final savedPttEnabled = prefs.getBool(_prefPttEnabledKey) ?? false;
     final savedPttKeyId = prefs.getInt(_prefPttKeyIdKey);
     final savedPttKeyLabel = prefs.getString(_prefPttKeyLabelKey);
+    final savedMicKeyId = prefs.getInt(_prefMicKeyIdKey);
+    final savedMicKeyLabel = prefs.getString(_prefMicKeyLabelKey);
+    final savedDeafenKeyId = prefs.getInt(_prefDeafenKeyIdKey);
+    final savedDeafenKeyLabel = prefs.getString(_prefDeafenKeyLabelKey);
+    final savedCamKeyId = prefs.getInt(_prefCamKeyIdKey);
+    final savedCamKeyLabel = prefs.getString(_prefCamKeyLabelKey);
     final savedNoise = prefs.getBool(_prefNoiseKey) ?? true;
     final savedEcho = prefs.getBool(_prefEchoKey) ?? true;
 
@@ -459,6 +479,18 @@ class _RoomScreenState extends State<RoomScreen>
       if (savedPttKeyId != null) _pttKeyId = savedPttKeyId;
       if (savedPttKeyLabel != null && savedPttKeyLabel.isNotEmpty) {
         _pttKeyLabel = savedPttKeyLabel;
+      }
+      if (savedMicKeyId != null) _micKeyId = savedMicKeyId;
+      if (savedMicKeyLabel != null && savedMicKeyLabel.isNotEmpty) {
+        _micKeyLabel = savedMicKeyLabel;
+      }
+      if (savedDeafenKeyId != null) _deafenKeyId = savedDeafenKeyId;
+      if (savedDeafenKeyLabel != null && savedDeafenKeyLabel.isNotEmpty) {
+        _deafenKeyLabel = savedDeafenKeyLabel;
+      }
+      if (savedCamKeyId != null) _camKeyId = savedCamKeyId;
+      if (savedCamKeyLabel != null && savedCamKeyLabel.isNotEmpty) {
+        _camKeyLabel = savedCamKeyLabel;
       }
       if (_pttEnabled) _micEnabled = false;
       _camScale = savedScale.clamp(0.75, 2.5);
@@ -1047,38 +1079,97 @@ class _RoomScreenState extends State<RoomScreen>
   bool _handleHardwareKey(KeyEvent event) {
     if (!mounted) return false;
 
-    // Ayarlar'dan Bas-Konuş tuşu atanırken basılan ilk tuşu kaydet.
-    if (_isBindingPttKey && event is KeyDownEvent) {
+    // Ayarlar'da bir kısayol tuşu atanırken basılan ilk tuşu kaydet.
+    if (_bindingTarget != _KeybindTarget.none && event is KeyDownEvent) {
+      final target = _bindingTarget;
       final key = event.logicalKey;
-      final label = key.keyLabel.isNotEmpty ? key.keyLabel.toUpperCase() : key.debugName ?? 'TUŞ';
+      final label = key.keyLabel.isNotEmpty
+          ? key.keyLabel.toUpperCase()
+          : key.debugName ?? 'TUŞ';
+
       setState(() {
-        _pttKeyId = key.keyId;
-        _pttKeyLabel = label;
-        _isBindingPttKey = false;
+        switch (target) {
+          case _KeybindTarget.ptt:
+            _pttKeyId = key.keyId;
+            _pttKeyLabel = label;
+            break;
+          case _KeybindTarget.mic:
+            _micKeyId = key.keyId;
+            _micKeyLabel = label;
+            break;
+          case _KeybindTarget.deafen:
+            _deafenKeyId = key.keyId;
+            _deafenKeyLabel = label;
+            break;
+          case _KeybindTarget.camera:
+            _camKeyId = key.keyId;
+            _camKeyLabel = label;
+            break;
+          case _KeybindTarget.none:
+            break;
+        }
+        _bindingTarget = _KeybindTarget.none;
       });
+
       unawaited(() async {
         final prefs = await SharedPreferences.getInstance();
-        await prefs.setInt(_prefPttKeyIdKey, key.keyId);
-        await prefs.setString(_prefPttKeyLabelKey, label);
+        switch (target) {
+          case _KeybindTarget.ptt:
+            await prefs.setInt(_prefPttKeyIdKey, key.keyId);
+            await prefs.setString(_prefPttKeyLabelKey, label);
+            break;
+          case _KeybindTarget.mic:
+            await prefs.setInt(_prefMicKeyIdKey, key.keyId);
+            await prefs.setString(_prefMicKeyLabelKey, label);
+            break;
+          case _KeybindTarget.deafen:
+            await prefs.setInt(_prefDeafenKeyIdKey, key.keyId);
+            await prefs.setString(_prefDeafenKeyLabelKey, label);
+            break;
+          case _KeybindTarget.camera:
+            await prefs.setInt(_prefCamKeyIdKey, key.keyId);
+            await prefs.setString(_prefCamKeyLabelKey, label);
+            break;
+          case _KeybindTarget.none:
+            break;
+        }
       }());
-      _showToast('Bas-Konuş tuşu atandı: $label');
+
+      final name = switch (target) {
+        _KeybindTarget.ptt => 'Bas-Konuş',
+        _KeybindTarget.mic => 'Mikrofon',
+        _KeybindTarget.deafen => 'Hoparlör',
+        _KeybindTarget.camera => 'Kamera',
+        _KeybindTarget.none => '',
+      };
+      _showToast('$name tuşu atandı: $label');
       return true;
     }
 
-    // Kısayollar: Ctrl+D (Sağırlaştır), Ctrl+M (Mikrofon)
-    if (event is KeyDownEvent && HardwareKeyboard.instance.isControlPressed) {
-      if (event.logicalKey == LogicalKeyboardKey.keyD) {
+    // Metin kutusuna yazı yazılırken kısayolları tetikleme.
+    final focusedWidget = FocusManager.instance.primaryFocus?.context?.widget;
+    if (focusedWidget is EditableText) return false;
+
+    final keyId = event.logicalKey.keyId;
+
+    // Özelleştirilebilir tek tuş kısayolları
+    if (event is KeyDownEvent) {
+      if (keyId == _deafenKeyId) {
         unawaited(_toggleDeafen());
         return true;
       }
-      if (event.logicalKey == LogicalKeyboardKey.keyM && !_pttEnabled) {
+      if (keyId == _camKeyId) {
+        unawaited(_toggleCamera());
+        return true;
+      }
+      if (keyId == _micKeyId && !_pttEnabled) {
         unawaited(_toggleMicrophone());
         return true;
       }
     }
 
     // Bas-Konuş (PTT) tuşunu basılı tutma / bırakma
-    if (_pttEnabled && !_deafened && event.logicalKey.keyId == _pttKeyId) {
+    if (_pttEnabled && !_deafened && keyId == _pttKeyId) {
       if (event is KeyDownEvent && !_micEnabled) {
         setState(() => _micEnabled = true);
         unawaited(_voiceService.setMicEnabled(true));
@@ -1096,7 +1187,7 @@ class _RoomScreenState extends State<RoomScreen>
   Future<void> _setPttEnabled(bool enabled) async {
     setState(() {
       _pttEnabled = enabled;
-      _isBindingPttKey = false;
+      _bindingTarget = _KeybindTarget.none;
       _micEnabled = !enabled && !_deafened;
     });
     await _voiceService.setMicEnabled(_micEnabled);
@@ -2566,8 +2657,8 @@ class _RoomScreenState extends State<RoomScreen>
               tooltip: _pttEnabled
                   ? 'Bas-Konuş ($_pttKeyLabel)'
                   : (_micEnabled
-                      ? 'Mikrofonu kapat (Ctrl+M)'
-                      : 'Mikrofonu aç (Ctrl+M)'),
+                      ? 'Mikrofonu kapat ($_micKeyLabel)'
+                      : 'Mikrofonu aç ($_micKeyLabel)'),
               selected: _micEnabled,
               glow: _speakingPeerIds.contains(widget.peerId),
               danger: !_micEnabled,
@@ -2580,8 +2671,8 @@ class _RoomScreenState extends State<RoomScreen>
                   ? Icons.headset_off_rounded
                   : Icons.headset_rounded,
               tooltip: _deafened
-                  ? 'Hoparlörü aç (Ctrl+D)'
-                  : 'Hoparlörü kapat (Ctrl+D)',
+                  ? 'Hoparlörü aç ($_deafenKeyLabel)'
+                  : 'Hoparlörü kapat ($_deafenKeyLabel)',
               selected: !_deafened,
               danger: _deafened,
               onTap: () => unawaited(_toggleDeafen()),
@@ -3358,26 +3449,42 @@ class _RoomScreenState extends State<RoomScreen>
             ),
           ],
         ),
-        if (_pttEnabled) ...[
-          const SizedBox(height: 10),
-          OutlinedButton.icon(
-            onPressed: () => setState(() => _isBindingPttKey = true),
-            icon: const Icon(Icons.keyboard_rounded, size: 17),
-            label: Text(
-              _isBindingPttKey
-                  ? 'Bir tuşa basın...'
-                  : 'Bas-Konuş Tuşu: $_pttKeyLabel (Değiştir)',
-            ),
-          ),
-        ],
-        const SizedBox(height: 6),
+        const SizedBox(height: 18),
         const Text(
-          'Kısayollar: Ctrl+M (Mikrofon) · Ctrl+D (Hoparlör)',
+          'TUŞ ATAMALARI',
           style: TextStyle(
             color: ChatLineColors.textMuted,
             fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.7,
           ),
         ),
+        const SizedBox(height: 8),
+        _buildKeybindRow(
+          label: 'Mikrofon Aç / Kapat',
+          keyLabel: _micKeyLabel,
+          target: _KeybindTarget.mic,
+        ),
+        const SizedBox(height: 6),
+        _buildKeybindRow(
+          label: 'Hoparlör Aç / Kapat',
+          keyLabel: _deafenKeyLabel,
+          target: _KeybindTarget.deafen,
+        ),
+        const SizedBox(height: 6),
+        _buildKeybindRow(
+          label: 'Kamera Aç / Kapat',
+          keyLabel: _camKeyLabel,
+          target: _KeybindTarget.camera,
+        ),
+        if (_pttEnabled) ...[
+          const SizedBox(height: 6),
+          _buildKeybindRow(
+            label: 'Bas-Konuş',
+            keyLabel: _pttKeyLabel,
+            target: _KeybindTarget.ptt,
+          ),
+        ],
         const SizedBox(height: 12),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
@@ -3580,6 +3687,63 @@ class _RoomScreenState extends State<RoomScreen>
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildKeybindRow({
+    required String label,
+    required String keyLabel,
+    required _KeybindTarget target,
+  }) {
+    final isBinding = _bindingTarget == target;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: isBinding
+            ? ChatLineColors.orange.withValues(alpha: 0.14)
+            : ChatLineColors.surfaceHover,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(
+          color: isBinding ? ChatLineColors.orange : ChatLineColors.border,
+        ),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              style: const TextStyle(
+                color: ChatLineColors.textPrimary,
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: () => setState(
+              () => _bindingTarget = isBinding ? _KeybindTarget.none : target,
+            ),
+            style: TextButton.styleFrom(
+              backgroundColor: ChatLineColors.bgDarkest,
+              foregroundColor:
+                  isBinding ? ChatLineColors.orange : ChatLineColors.orangeSoft,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              minimumSize: Size.zero,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+                side: BorderSide(
+                  color:
+                      isBinding ? ChatLineColors.orange : ChatLineColors.border,
+                ),
+              ),
+            ),
+            child: Text(
+              isBinding ? 'Bir tuşa basın...' : keyLabel,
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
