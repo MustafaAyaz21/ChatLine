@@ -30,6 +30,18 @@ class ConnectionStats {
   );
 }
 
+/// Yayın ve ses kalitesi kademeleri.
+enum StreamQualityMode {
+  /// 480p · 15 FPS · ~350 kbps video, 20 kbps ses (mobil veri tasarrufu).
+  low,
+
+  /// 720p · 30 FPS · 1.2–1.8 Mbps video, 48 kbps ses.
+  standard,
+
+  /// 1080p · 30/60 FPS · 2.5–4.5 Mbps video, 64 kbps ses.
+  high,
+}
+
 /// P2P ses/video bağlantı durumları.
 enum VoiceConnectionState {
   idle,
@@ -66,6 +78,7 @@ class _PeerSession {
   final Set<String> processedCandidateKeys = {};
 
   VoiceConnectionState state = VoiceConnectionState.connecting;
+  MediaStreamTrack? remoteAudioTrack;
   MediaStream? remoteCameraStream;
   MediaStream? remoteScreenStream;
   String? remoteCameraStreamId;
@@ -83,8 +96,8 @@ class WebRtcVoiceService {
     required this.localPeerId,
     required this._rtdb,
     IceServerService? iceServerService,
-    this.maxAudioBitrateBps = 20000,
-    this.maxSenderBitrateBps = 24000,
+    this.maxAudioBitrateBps = 48000,
+    this.maxSenderBitrateBps = 64000,
     this.onStateChanged,
     this.onError,
     this.onLocalScreenStreamChanged,
@@ -100,10 +113,10 @@ class WebRtcVoiceService {
   final FirebaseRtdbService _rtdb;
   final IceServerService _iceServerService;
 
-  /// Opus hedef maksimum ortalama bitrate değeri (bps). Varsayılan: 20 kbps.
+  /// Opus hedef maksimum ortalama bitrate değeri (bps). Varsayılan: 48 kbps.
   final int maxAudioBitrateBps;
 
-  /// `RTCRtpSender.setParameters()` için maksimum ses bitrate sınırı (bps). Varsayılan: 24 kbps.
+  /// `RTCRtpSender.setParameters()` için maksimum ses bitrate sınırı (bps). Varsayılan: 64 kbps.
   final int maxSenderBitrateBps;
 
   final void Function(VoiceConnectionState state)? onStateChanged;
@@ -118,6 +131,7 @@ class WebRtcVoiceService {
   final void Function(Set<String> speakingPeerIds)? onSpeakingPeersChanged;
 
   final Map<String, _PeerSession> _sessions = {};
+  final Map<String, double> _peerVolumes = {};
   final Set<String> _connectingPeers = {};
   Set<String> _speakingPeerIds = {};
   Timer? _speakingTimer;
@@ -130,7 +144,8 @@ class WebRtcVoiceService {
   bool _micEnabled = true;
   bool _camEnabled = false;
   bool _isScreenSharing = false;
-  bool _lowDataMode = false;
+  StreamQualityMode _qualityMode = StreamQualityMode.standard;
+  String? _selectedMicDeviceId;
   bool _disposed = false;
 
   Timer? _statsTimer;
@@ -143,7 +158,9 @@ class WebRtcVoiceService {
   bool get micEnabled => _micEnabled;
   bool get camEnabled => _camEnabled;
   bool get isScreenSharing => _isScreenSharing;
-  bool get lowDataMode => _lowDataMode;
+  StreamQualityMode get qualityMode => _qualityMode;
+  bool get lowDataMode => _qualityMode == StreamQualityMode.low;
+  String? get selectedMicDeviceId => _selectedMicDeviceId;
   int get peerCount => _sessions.length;
 
   String _pairKey(String a, String b) =>
@@ -314,6 +331,23 @@ class WebRtcVoiceService {
     }
   }
 
+  /// Belirli bir katılımcının yerel duyma ses seviyesini döndürür (`0.0` – `5.0`).
+  double getPeerVolume(String remotePeerId) =>
+      _peerVolumes[remotePeerId] ?? 1.0;
+
+  /// Belirli bir katılımcının bizdeki ses yüksekliğini ayarlar (`0.0` = %0, `5.0` = %500).
+  Future<void> setPeerVolume(String remotePeerId, double volume) async {
+    final clamped = volume.clamp(0.0, 5.0);
+    _peerVolumes[remotePeerId] = clamped;
+
+    final track = _sessions[remotePeerId]?.remoteAudioTrack;
+    if (track != null) {
+      try {
+        await Helper.setVolume(clamped, track);
+      } catch (_) {}
+    }
+  }
+
   /// Yerel mikrofonu önceden hazırlar (karşı taraf odaya katılmadan önce).
   Future<void> ensureLocalAudioReady() async {
     if (_disposed) return;
@@ -337,12 +371,86 @@ class WebRtcVoiceService {
     } catch (_) {}
   }
 
-  /// Tasarruf Modunu (Düşük Veri) tüm aktif eşlerde açar veya kapatır.
-  Future<void> setLowDataMode(bool enabled) async {
-    _lowDataMode = enabled;
+  /// Kullanılabilir mikrofon (ses giriş) cihazlarını listeler.
+  Future<List<MediaDeviceInfo>> getAudioInputDevices() async {
+    try {
+      final devices = await navigator.mediaDevices.enumerateDevices();
+      return devices.where((d) => d.kind == 'audioinput').toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Seçili mikrofon cihazını değiştirir; aktif görüşmeyi kesmeden sesi aktarır.
+  Future<bool> setAudioInputDevice(String deviceId) async {
+    if (_disposed) return false;
+    _selectedMicDeviceId = deviceId;
+
+    try {
+      final newStream = await navigator.mediaDevices.getUserMedia({
+        'audio': {
+          'deviceId': {'exact': deviceId},
+          'echoCancellation': true,
+          'noiseSuppression': true,
+          'autoGainControl': true,
+          'channelCount': 1,
+        },
+        'video': false,
+      });
+
+      final newTracks = newStream.getAudioTracks();
+      if (newTracks.isEmpty) {
+        await _disposeStream(newStream);
+        return false;
+      }
+
+      final newTrack = newTracks.first;
+      newTrack.enabled = _micEnabled;
+
+      for (final session in _sessions.values) {
+        final sender = session.audioSender;
+        if (sender != null) {
+          try {
+            await sender.replaceTrack(newTrack);
+          } catch (_) {}
+        }
+      }
+
+      final oldTrack = _localAudioTrack;
+      final oldStream = _localAudioStream;
+      _localAudioTrack = newTrack;
+      _localAudioStream = newStream;
+
+      if (oldTrack != null) {
+        try {
+          await oldTrack.stop();
+        } catch (_) {}
+      }
+      if (oldStream != null) {
+        try {
+          await oldStream.dispose();
+        } catch (_) {}
+      }
+      return true;
+    } catch (e) {
+      onError?.call('Mikrofon değiştirilemedi: $e');
+      return false;
+    }
+  }
+
+  /// 3 kademeli yayın ve ses kalitesini tüm aktif eşlerde uygular.
+  Future<void> setQualityMode(StreamQualityMode mode) async {
+    _qualityMode = mode;
     for (final session in _sessions.values) {
       await _applySessionSenderParameters(session);
     }
+  }
+
+  /// Tasarruf Modunu (Düşük Veri) tüm aktif eşlerde açar veya kapatır.
+  Future<void> setLowDataMode(bool enabled) async {
+    await setQualityMode(
+      enabled ? StreamQualityMode.low : StreamQualityMode.standard,
+    );
   }
 
   Future<void> _applySessionSenderParameters(_PeerSession session) async {
@@ -367,7 +475,11 @@ class WebRtcVoiceService {
       final encodings = params.encodings;
       if (encodings == null || encodings.isEmpty) return;
 
-      final targetBitrate = _lowDataMode ? maxAudioBitrateBps : maxSenderBitrateBps;
+      final targetBitrate = switch (_qualityMode) {
+        StreamQualityMode.low => 20000,
+        StreamQualityMode.standard => 48000,
+        StreamQualityMode.high => 64000,
+      };
       for (final encoding in encodings) {
         encoding.maxBitrate = targetBitrate;
       }
@@ -387,14 +499,22 @@ class WebRtcVoiceService {
       if (encodings == null || encodings.isEmpty) return;
 
       for (final encoding in encodings) {
-        if (_lowDataMode) {
-          encoding.maxBitrate = 350000;
-          encoding.maxFramerate = 15;
-          encoding.scaleResolutionDownBy = isScreen ? 2.0 : 1.0;
-        } else {
-          encoding.maxBitrate = isScreen ? 2000000 : 1200000;
-          encoding.maxFramerate = 30;
-          encoding.scaleResolutionDownBy = 1.0;
+        switch (_qualityMode) {
+          case StreamQualityMode.low:
+            encoding.maxBitrate = 350000;
+            encoding.maxFramerate = 15;
+            encoding.scaleResolutionDownBy = isScreen ? 2.0 : 1.0;
+            break;
+          case StreamQualityMode.standard:
+            encoding.maxBitrate = isScreen ? 1800000 : 1200000;
+            encoding.maxFramerate = 30;
+            encoding.scaleResolutionDownBy = 1.0;
+            break;
+          case StreamQualityMode.high:
+            encoding.maxBitrate = isScreen ? 4500000 : 2500000;
+            encoding.maxFramerate = isScreen ? 60 : 30;
+            encoding.scaleResolutionDownBy = 1.0;
+            break;
         }
       }
       await sender.setParameters(params);
@@ -406,13 +526,19 @@ class WebRtcVoiceService {
     if (_disposed || _camEnabled) return _camEnabled;
 
     try {
+      final (idealW, idealH, idealFps) = switch (_qualityMode) {
+        StreamQualityMode.low => (640, 480, 15),
+        StreamQualityMode.standard => (1280, 720, 30),
+        StreamQualityMode.high => (1920, 1080, 30),
+      };
+
       final stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
         'audio': false,
         'video': <String, dynamic>{
           'facingMode': 'user',
-          'width': <String, dynamic>{'ideal': 640},
-          'height': <String, dynamic>{'ideal': 480},
-          'frameRate': <String, dynamic>{'ideal': 24, 'max': 30},
+          'width': <String, dynamic>{'ideal': idealW},
+          'height': <String, dynamic>{'ideal': idealH},
+          'frameRate': <String, dynamic>{'ideal': idealFps, 'max': 60},
         },
       });
 
@@ -506,6 +632,13 @@ class WebRtcVoiceService {
     bool includeSystemAudio = true,
   }) async {
     if (_disposed || _isScreenSharing) return _isScreenSharing;
+
+    if (Platform.isAndroid) {
+      onError?.call(
+        'Android 14+ sürümünde ekran paylaşımı geçici olarak kapalıdır; lütfen Birlikte İzle veya PC ekran paylaşımını kullanın.',
+      );
+      return false;
+    }
 
     try {
       final Map<String, dynamic> constraints;
@@ -631,13 +764,17 @@ class WebRtcVoiceService {
       return;
     }
 
+    final audioConstraints = <String, dynamic>{
+      'echoCancellation': true,
+      'noiseSuppression': true,
+      'autoGainControl': true,
+      'channelCount': 1,
+      if (_selectedMicDeviceId != null && _selectedMicDeviceId!.isNotEmpty)
+        'deviceId': {'exact': _selectedMicDeviceId},
+    };
+
     final stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
-      'audio': <String, dynamic>{
-        'echoCancellation': true,
-        'noiseSuppression': true,
-        'autoGainControl': true,
-        'channelCount': 1,
-      },
+      'audio': audioConstraints,
       'video': false,
     });
     _localAudioStream = stream;
@@ -686,7 +823,18 @@ class WebRtcVoiceService {
     }
 
     pc.onTrack = (RTCTrackEvent event) {
-      if (_disposed || event.track.kind != 'video') return;
+      if (_disposed) return;
+
+      if (event.track.kind == 'audio') {
+        session.remoteAudioTrack = event.track;
+        final vol = _peerVolumes[session.remotePeerId] ?? 1.0;
+        unawaited(
+          Helper.setVolume(vol, event.track).catchError((_) {}),
+        );
+        return;
+      }
+
+      if (event.track.kind != 'video') return;
       final stream = event.streams.isNotEmpty ? event.streams.first : null;
       if (stream == null) return;
 
@@ -844,6 +992,12 @@ class WebRtcVoiceService {
     final pc = session.pc;
     if (pc == null || _disposed) return;
 
+    // Çakışmayı (glare) önlemek için yalnızca kararlı (stable) durumda offer gönder.
+    if (pc.signalingState != null &&
+        pc.signalingState != RTCSignalingState.RTCSignalingStateStable) {
+      return;
+    }
+
     try {
       final offer = await pc.createOffer({
         'offerToReceiveAudio': true,
@@ -893,6 +1047,15 @@ class WebRtcVoiceService {
         await _safeDelete(_candidatesPath(session.pairKey, localPeerId));
       }
 
+      if (pc.signalingState ==
+          RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
+        // Çakışma anında küçük peerId (caller) öncelikli olsun; callee rollback yapsın.
+        if (session.isCaller) return;
+        try {
+          await pc.setLocalDescription(RTCSessionDescription('', 'rollback'));
+        } catch (_) {}
+      }
+
       await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
       session.remoteDescriptionSet = true;
       await _flushPendingCandidates(session);
@@ -914,6 +1077,24 @@ class WebRtcVoiceService {
         'from': localPeerId,
         'createdAt': DateTime.now().millisecondsSinceEpoch,
       });
+
+      // Yeni katılan taraf (caller) bağlantıyı açmadan önce yerel kamera/ekran
+      // zaten açıksa, sonradan katılanın kesin görmesi için yeniden müzakere et.
+      if (_camEnabled || _isScreenSharing) {
+        unawaited(
+          Future<void>.delayed(
+            const Duration(milliseconds: 600),
+            () {
+              if (!_disposed &&
+                  session.pc != null &&
+                  (_camEnabled || _isScreenSharing)) {
+                return _renegotiateOffer(session);
+              }
+              return null;
+            },
+          ),
+        );
+      }
     } catch (e) {
       session.lastHandledOfferCreatedAt = previous;
       session.state = VoiceConnectionState.failed;
@@ -939,6 +1120,12 @@ class WebRtcVoiceService {
     final type = answerMap['type'];
     final pc = session.pc;
     if (sdp is! String || type is! String || pc == null) return;
+
+    if (pc.signalingState != null &&
+        pc.signalingState !=
+            RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
+      return;
+    }
 
     final previous = session.lastHandledAnswerCreatedAt;
     session.lastHandledAnswerCreatedAt = createdAt == 0 ? 1 : createdAt;
@@ -1198,14 +1385,14 @@ class WebRtcVoiceService {
     return null;
   }
 
-  /// SDP içindeki Opus `fmtp` satırını ultra düşük veri tüketimi için ayarlar.
+  /// SDP içindeki Opus `fmtp` satırını ultra net/tasarruflu ses için ayarlar.
   static String tuneOpusSdp(
     String sdp, {
-    int maxAverageBitrateBps = 20000,
+    int maxAverageBitrateBps = 48000,
   }) {
     if (sdp.isEmpty) return sdp;
 
-    final clampedBitrate = maxAverageBitrateBps.clamp(16000, 24000);
+    final clampedBitrate = maxAverageBitrateBps.clamp(16000, 64000);
     final lines = sdp.split('\r\n');
 
     String? opusPayloadType;
@@ -1284,6 +1471,7 @@ class WebRtcVoiceService {
     session.pc = null;
     session.audioSender = null;
     session.cameraSender = null;
+    session.remoteAudioTrack = null;
     session.screenSenders.clear();
 
     if (session.remoteCameraStream != null) {

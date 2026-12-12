@@ -140,8 +140,11 @@ class _RoomScreenState extends State<RoomScreen>
   bool _hasLocalCamera = false;
   bool _hasLocalScreen = false;
   bool _hasRemoteScreen = false;
+  bool _showSelfScreenPreview = false;
   String? _remoteScreenOwnerPeerId;
   bool _renderersReady = false;
+  List<MediaDeviceInfo> _audioInputs = const [];
+  String? _selectedAudioInputId;
   String? _currentVersion;
   UpdateInfo? _availableUpdate;
 
@@ -222,6 +225,7 @@ class _RoomScreenState extends State<RoomScreen>
           setState(() {
             _hasLocalScreen = stream != null;
             _screenShareEnabled = stream != null;
+            if (stream == null) _showSelfScreenPreview = false;
           });
           _resetAutoHideTimer();
         }());
@@ -857,14 +861,29 @@ class _RoomScreenState extends State<RoomScreen>
 
   Future<void> _setQuality(_StreamQuality next) async {
     setState(() => _quality = next);
-    await _voiceService.setLowDataMode(next == _StreamQuality.low);
+    final mode = switch (next) {
+      _StreamQuality.low => StreamQualityMode.low,
+      _StreamQuality.standard => StreamQualityMode.standard,
+      _StreamQuality.high => StreamQualityMode.high,
+    };
+    await _voiceService.setQualityMode(mode);
 
     final label = switch (next) {
-      _StreamQuality.low => 'Yayın kalitesi: Tasarruf',
-      _StreamQuality.standard => 'Yayın kalitesi: Standart',
-      _StreamQuality.high => 'Yayın kalitesi: Yüksek',
+      _StreamQuality.low => 'Tasarruf (480p · 15 FPS · ~350 kbps)',
+      _StreamQuality.standard => 'Standart (720p · 30 FPS · ~1.8 Mbps)',
+      _StreamQuality.high => 'Yüksek (1080p · 60 FPS · ~4.5 Mbps)',
     };
     _showToast(label);
+  }
+
+  Future<void> _loadAudioInputDevices() async {
+    final devices = await _voiceService.getAudioInputDevices();
+    if (!mounted) return;
+    setState(() {
+      _audioInputs = devices;
+      _selectedAudioInputId = _voiceService.selectedMicDeviceId ??
+          (devices.isNotEmpty ? devices.first.deviceId : null);
+    });
   }
 
   Future<void> _toggleScreenShare() async {
@@ -941,9 +960,11 @@ class _RoomScreenState extends State<RoomScreen>
   }
 
   void _toggleDrawer(_OpenDrawer drawer) {
-    setState(() {
-      _openDrawer = _openDrawer == drawer ? _OpenDrawer.none : drawer;
-    });
+    final opening = _openDrawer == drawer ? _OpenDrawer.none : drawer;
+    setState(() => _openDrawer = opening);
+    if (opening == _OpenDrawer.settings) {
+      unawaited(_loadAudioInputDevices());
+    }
     _resetAutoHideTimer();
   }
 
@@ -1116,11 +1137,23 @@ class _RoomScreenState extends State<RoomScreen>
     required bool isWide,
   }) {
     if (_watchPartyEnabled) {
-      return WatchPartyPanel(
-        key: _watchPartyKey,
-        service: _watchPartyService,
-        initialState: _remoteWatchPartyState,
-        onClose: () => unawaited(_toggleWatchParty()),
+      final controlsShown =
+          _controlsVisible || _openDrawer != _OpenDrawer.none;
+      return AnimatedPadding(
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOut,
+        padding: EdgeInsets.only(
+          top: controlsShown ? 60 : 8,
+          bottom: controlsShown ? 74 : 8,
+          left: 10,
+          right: 10,
+        ),
+        child: WatchPartyPanel(
+          key: _watchPartyKey,
+          service: _watchPartyService,
+          initialState: _remoteWatchPartyState,
+          onClose: () => unawaited(_toggleWatchParty()),
+        ),
       );
     }
 
@@ -1227,6 +1260,7 @@ class _RoomScreenState extends State<RoomScreen>
       ),
       for (final p in remotes)
         _buildParticipantCard(
+          peerId: p.peerId,
           name: p.name,
           isLocal: false,
           online: p.online,
@@ -1267,7 +1301,133 @@ class _RoomScreenState extends State<RoomScreen>
     );
   }
 
+  Future<void> _showPeerVolumeDialog(_Participant participant) async {
+    var volumePct = (_voiceService.getPeerVolume(participant.peerId) * 100)
+        .round()
+        .clamp(0, 500);
+
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            void applyVolume(int pct) {
+              setDialogState(() => volumePct = pct.clamp(0, 500));
+              unawaited(
+                _voiceService.setPeerVolume(
+                  participant.peerId,
+                  volumePct / 100.0,
+                ),
+              );
+            }
+
+            return AlertDialog(
+              backgroundColor: ChatLineColors.surfaceCard,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: const BorderSide(color: ChatLineColors.border),
+              ),
+              title: Row(
+                children: [
+                  _buildAvatar(
+                    participant.name,
+                    ChatLineColors.orangeSoft,
+                    participant.online,
+                    avatarBytes: participant.avatarBytes,
+                    radius: 18,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      participant.name,
+                      style: const TextStyle(
+                        color: ChatLineColors.textPrimary,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                  Text(
+                    '%$volumePct',
+                    style: TextStyle(
+                      color: volumePct > 100
+                          ? ChatLineColors.orange
+                          : ChatLineColors.textPrimary,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Kullanıcı Ses Seviyesi',
+                    style: TextStyle(
+                      color: ChatLineColors.textMuted,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  Slider(
+                    min: 0,
+                    max: 500,
+                    divisions: 50,
+                    value: volumePct.toDouble(),
+                    activeColor: ChatLineColors.orange,
+                    inactiveColor: ChatLineColors.border,
+                    onChanged: (value) => applyVolume(value.round()),
+                  ),
+                  if (volumePct > 150)
+                    const Text(
+                      'Çok yüksek kazanç seste cızırtı yapabilir.',
+                      style: TextStyle(
+                        color: ChatLineColors.orangeSoft,
+                        fontSize: 11.5,
+                      ),
+                    ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final preset in const [0, 100, 250, 500])
+                        ChoiceChip(
+                          label: Text(
+                            preset == 0 ? 'Sustur' : '%$preset',
+                            style: const TextStyle(fontSize: 12),
+                          ),
+                          selected: volumePct == preset,
+                          selectedColor: ChatLineColors.orange,
+                          labelStyle: TextStyle(
+                            color: volumePct == preset
+                                ? ChatLineColors.onOrange
+                                : ChatLineColors.textPrimary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                          onSelected: (_) => applyVolume(preset),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text('Tamam'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _buildParticipantCard({
+    String? peerId,
     required String name,
     required bool isLocal,
     required bool online,
@@ -1276,12 +1436,24 @@ class _RoomScreenState extends State<RoomScreen>
     Uint8List? avatarBytes,
     RTCVideoRenderer? camRenderer,
   }) {
+    Widget wrapContextMenu(Widget child) {
+      if (isLocal || peerId == null) return child;
+      final participant = _participants[peerId];
+      if (participant == null) return child;
+      return GestureDetector(
+        onSecondaryTap: () => unawaited(_showPeerVolumeDialog(participant)),
+        onLongPress: () => unawaited(_showPeerVolumeDialog(participant)),
+        child: child,
+      );
+    }
+
     final hasVideo = _renderersReady &&
         camRenderer != null &&
         camRenderer.srcObject != null;
 
     if (hasVideo) {
-      return AnimatedContainer(
+      return wrapContextMenu(
+        AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         decoration: BoxDecoration(
           color: Colors.black,
@@ -1348,10 +1520,11 @@ class _RoomScreenState extends State<RoomScreen>
             ),
           ],
         ),
-      );
+      ));
     }
 
-    return AnimatedContainer(
+    return wrapContextMenu(
+      AnimatedContainer(
       duration: const Duration(milliseconds: 180),
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
@@ -1431,7 +1604,7 @@ class _RoomScreenState extends State<RoomScreen>
           ),
         ],
       ),
-    );
+    ));
   }
 
   Widget _buildScreenShareStage(_Participant? screenOwner) {
@@ -1441,6 +1614,89 @@ class _RoomScreenState extends State<RoomScreen>
     final label = showingRemote
         ? '${screenOwner?.name ?? 'Misafir'} ekran paylaşıyor'
         : 'Ekranınızı paylaşıyorsunuz';
+
+    // Kendi ekranını paylaşırken sonsuz ayna efektini önlemek için
+    // varsayılan olarak sade bilgi kartı göster.
+    if (!showingRemote && !_showSelfScreenPreview) {
+      return Container(
+        decoration: const BoxDecoration(
+          gradient: RadialGradient(
+            center: Alignment(0, -0.1),
+            radius: 0.9,
+            colors: [Color(0x1CFF7A1A), ChatLineColors.bgDarkest],
+          ),
+        ),
+        child: Center(
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 24),
+            margin: const EdgeInsets.all(24),
+            decoration: BoxDecoration(
+              color: ChatLineColors.surfaceCard,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(
+                color: ChatLineColors.orange.withValues(alpha: 0.45),
+              ),
+            ),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(
+                  Icons.screen_share_rounded,
+                  color: ChatLineColors.orange,
+                  size: 40,
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  'Ekranınızı paylaşıyorsunuz',
+                  style: TextStyle(
+                    color: ChatLineColors.textPrimary,
+                    fontSize: 18,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                const Text(
+                  'Sonsuz ayna efektini önlemek için yerel önizleme gizlendi.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: ChatLineColors.textMuted,
+                    fontSize: 12.5,
+                  ),
+                ),
+                const SizedBox(height: 18),
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    OutlinedButton.icon(
+                      onPressed: () =>
+                          setState(() => _showSelfScreenPreview = true),
+                      icon: const Icon(Icons.visibility_rounded, size: 17),
+                      label: const Text('Önizlemeyi Göster'),
+                    ),
+                    ElevatedButton.icon(
+                      onPressed: () =>
+                          unawaited(_voiceService.stopScreenShare()),
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: ChatLineColors.danger,
+                        foregroundColor: Colors.white,
+                        elevation: 0,
+                      ),
+                      icon: const Icon(
+                        Icons.stop_screen_share_rounded,
+                        size: 17,
+                      ),
+                      label: const Text('Paylaşımı Durdur'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return Container(
       color: const Color(0xFF0D0A0F),
@@ -1455,22 +1711,40 @@ class _RoomScreenState extends State<RoomScreen>
             Positioned(
               left: 16,
               bottom: 78,
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                decoration: BoxDecoration(
-                  color: ChatLineColors.bgDarkest.withValues(alpha: 0.8),
-                  borderRadius: BorderRadius.circular(999),
-                  border: Border.all(color: ChatLineColors.border),
-                ),
-                child: Text(
-                  label,
-                  style: const TextStyle(
-                    color: ChatLineColors.orangeSoft,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w600,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 5,
+                    ),
+                    decoration: BoxDecoration(
+                      color: ChatLineColors.bgDarkest.withValues(alpha: 0.8),
+                      borderRadius: BorderRadius.circular(999),
+                      border: Border.all(color: ChatLineColors.border),
+                    ),
+                    child: Text(
+                      label,
+                      style: const TextStyle(
+                        color: ChatLineColors.orangeSoft,
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
-                ),
+                  if (!showingRemote) ...[
+                    const SizedBox(width: 8),
+                    ActionChip(
+                      label: const Text(
+                        'Önizlemeyi Gizle',
+                        style: TextStyle(fontSize: 11.5),
+                      ),
+                      onPressed: () =>
+                          setState(() => _showSelfScreenPreview = false),
+                    ),
+                  ],
+                ],
               ),
             ),
         ],
@@ -1492,11 +1766,15 @@ class _RoomScreenState extends State<RoomScreen>
         ),
       for (final p in remotes)
         if (_remoteCameraRenderers[p.peerId]?.srcObject != null)
-          _buildMiniCamTile(
-            name: p.name,
-            renderer: _remoteCameraRenderers[p.peerId]!,
-            mirror: false,
-            speaking: _speakingPeerIds.contains(p.peerId),
+          GestureDetector(
+            onSecondaryTap: () => unawaited(_showPeerVolumeDialog(p)),
+            onLongPress: () => unawaited(_showPeerVolumeDialog(p)),
+            child: _buildMiniCamTile(
+              name: p.name,
+              renderer: _remoteCameraRenderers[p.peerId]!,
+              mirror: false,
+              speaking: _speakingPeerIds.contains(p.peerId),
+            ),
           ),
     ];
 
@@ -2117,6 +2395,66 @@ class _RoomScreenState extends State<RoomScreen>
         const Divider(),
         const SizedBox(height: 14),
         const Text(
+          'MİKROFON SEÇİMİ',
+          style: TextStyle(
+            color: ChatLineColors.textMuted,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (_audioInputs.isEmpty)
+          const Text(
+            'Mikrofon cihazı bulunamadı.',
+            style: TextStyle(color: ChatLineColors.textMuted, fontSize: 12),
+          )
+        else
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: ChatLineColors.surfaceHover,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: ChatLineColors.border),
+            ),
+            child: DropdownButtonHideUnderline(
+              child: DropdownButton<String>(
+                isExpanded: true,
+                value: _audioInputs.any(
+                  (d) => d.deviceId == _selectedAudioInputId,
+                )
+                    ? _selectedAudioInputId
+                    : _audioInputs.first.deviceId,
+                dropdownColor: ChatLineColors.surfaceCard,
+                style: const TextStyle(
+                  color: ChatLineColors.textPrimary,
+                  fontSize: 12.5,
+                ),
+                items: [
+                  for (final device in _audioInputs)
+                    DropdownMenuItem(
+                      value: device.deviceId,
+                      child: Text(
+                        device.label.isNotEmpty ? device.label : 'Mikrofon',
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                ],
+                onChanged: (deviceId) {
+                  if (deviceId == null) return;
+                  setState(() => _selectedAudioInputId = deviceId);
+                  unawaited(() async {
+                    final ok = await _voiceService.setAudioInputDevice(deviceId);
+                    if (ok) _showToast('Mikrofon değiştirildi');
+                  }());
+                },
+              ),
+            ),
+          ),
+        const SizedBox(height: 20),
+        const Divider(),
+        const SizedBox(height: 14),
+        const Text(
           'KAMERA YERLEŞİMİ',
           style: TextStyle(
             color: ChatLineColors.textMuted,
@@ -2268,23 +2606,28 @@ class _RoomScreenState extends State<RoomScreen>
     bool glow = false,
   }) {
     final initial = name.isNotEmpty ? name.characters.first.toUpperCase() : '?';
-    return Container(
-      decoration: glow
-          ? BoxDecoration(
-              shape: BoxShape.circle,
-              boxShadow: [
-                BoxShadow(
-                  color: ChatLineColors.orange.withValues(alpha: 0.35),
-                  blurRadius: 24,
-                  spreadRadius: 2,
-                ),
-              ],
-            )
-          : null,
-      child: Stack(
-        clipBehavior: Clip.none,
-        children: [
-          CircleAvatar(
+
+    final coreAvatar = Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Container(
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: glow ? ChatLineColors.orange : Colors.transparent,
+              width: glow ? 2.6 : 0,
+            ),
+            boxShadow: glow
+                ? [
+                    BoxShadow(
+                      color: ChatLineColors.orange.withValues(alpha: 0.6),
+                      blurRadius: 18,
+                      spreadRadius: 2,
+                    ),
+                  ]
+                : null,
+          ),
+          child: CircleAvatar(
             radius: radius,
             backgroundColor: accent.withValues(alpha: 0.2),
             backgroundImage:
@@ -2300,25 +2643,69 @@ class _RoomScreenState extends State<RoomScreen>
                   )
                 : null,
           ),
-          Positioned(
-            right: 2,
-            bottom: 2,
-            child: Container(
-              width: radius >= 30 ? 17 : 11,
-              height: radius >= 30 ? 17 : 11,
-              decoration: BoxDecoration(
-                color:
-                    online ? ChatLineColors.online : ChatLineColors.textMuted,
-                shape: BoxShape.circle,
-                border: Border.all(
-                  color: ChatLineColors.surfaceCard,
-                  width: 3,
-                ),
+        ),
+        Positioned(
+          right: 2,
+          bottom: 2,
+          child: Container(
+            width: radius >= 30 ? 17 : 11,
+            height: radius >= 30 ? 17 : 11,
+            decoration: BoxDecoration(
+              color: online ? ChatLineColors.online : ChatLineColors.textMuted,
+              shape: BoxShape.circle,
+              border: Border.all(
+                color: ChatLineColors.surfaceCard,
+                width: 3,
               ),
             ),
           ),
-        ],
-      ),
+        ),
+      ],
+    );
+
+    if (!glow) return coreAvatar;
+
+    // Konuşma anında profil fotoğrafının etrafından dışarı doğru yayılan
+    // turuncu ışık dalgası (düzeni kaydırmadan clipBehavior: Clip.none ile).
+    return AnimatedBuilder(
+      animation: _pulseController,
+      builder: (context, child) {
+        final t = _pulseController.value;
+        final ringSize = (radius * 2) + 12 + (t * 26);
+        final opacity = (0.7 * (1 - t * 0.7)).clamp(0.0, 1.0);
+
+        return Stack(
+          alignment: Alignment.center,
+          clipBehavior: Clip.none,
+          children: [
+            Positioned(
+              child: IgnorePointer(
+                child: Container(
+                  width: ringSize,
+                  height: ringSize,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: ChatLineColors.orange.withValues(alpha: opacity),
+                      width: 2.2,
+                    ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: ChatLineColors.orange
+                            .withValues(alpha: opacity * 0.55),
+                        blurRadius: 14 + (t * 20),
+                        spreadRadius: 2 + (t * 9),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            child!,
+          ],
+        );
+      },
+      child: coreAvatar,
     );
   }
 }
