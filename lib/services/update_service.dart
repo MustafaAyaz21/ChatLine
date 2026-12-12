@@ -44,14 +44,19 @@ class UpdateService {
     return info.version;
   }
 
-  /// GitHub Releases üzerindeki en son sürümü kontrol eder.
-  /// Yeni sürüm varsa [UpdateInfo], yoksa `null` döndürür.
+  /// GitHub Releases üzerinde **bu platformun dosyasını içeren** en son sürümü
+  /// kontrol eder. Yeni sürüm varsa [UpdateInfo], yoksa `null` döndürür.
   Future<UpdateInfo?> checkForUpdate() async {
     final currentVersion = await getCurrentVersion();
+    final targetAssetName = Platform.isAndroid
+        ? UpdateConfig.androidAssetName
+        : (Platform.isWindows ? UpdateConfig.windowsAssetName : null);
+
+    if (targetAssetName == null) return null;
 
     final response = await _client
         .get(
-          Uri.parse(UpdateConfig.latestReleaseApiUrl),
+          Uri.parse(UpdateConfig.releasesListApiUrl),
           headers: const {
             'Accept': 'application/vnd.github+json',
             'User-Agent': 'ChatLine-App',
@@ -59,7 +64,6 @@ class UpdateService {
         )
         .timeout(const Duration(seconds: 10));
 
-    // Henüz hiç release yayınlanmamışsa (404) sessizce güncel kabul et.
     if (response.statusCode == 404) return null;
 
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -68,45 +72,55 @@ class UpdateService {
       );
     }
 
-    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-    final tagName = (decoded['tag_name'] as String? ?? '').trim();
-    if (tagName.isEmpty) return null;
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List || decoded.isEmpty) return null;
 
-    final latestVersion = _stripVersionPrefix(tagName);
-    if (!isNewerVersion(latestVersion, currentVersion)) {
-      return null;
-    }
+    for (final rawRelease in decoded) {
+      if (rawRelease is! Map<String, dynamic>) continue;
+      if (rawRelease['draft'] == true || rawRelease['prerelease'] == true) {
+        continue;
+      }
 
-    final releaseNotes = (decoded['body'] as String? ?? '').trim();
-    final htmlUrl =
-        (decoded['html_url'] as String? ?? UpdateConfig.releasesPageUrl).trim();
-
-    final targetAssetName = Platform.isAndroid
-        ? UpdateConfig.androidAssetName
-        : (Platform.isWindows ? UpdateConfig.windowsAssetName : null);
-
-    String? downloadUrl;
-    final assets = decoded['assets'];
-    if (targetAssetName != null && assets is List) {
-      for (final asset in assets) {
-        if (asset is Map && asset['name'] == targetAssetName) {
-          downloadUrl = asset['browser_download_url'] as String?;
-          break;
+      // Bu sürümde mevcut platformun dosyası (APK / Setup.exe) yoksa atla!
+      String? downloadUrl;
+      final assets = rawRelease['assets'];
+      if (assets is List) {
+        for (final asset in assets) {
+          if (asset is Map && asset['name'] == targetAssetName) {
+            downloadUrl = asset['browser_download_url'] as String?;
+            break;
+          }
         }
       }
+      if (downloadUrl == null) continue;
+
+      final tagName = (rawRelease['tag_name'] as String? ?? '').trim();
+      if (tagName.isEmpty) continue;
+
+      final latestVersion = _stripVersionPrefix(tagName);
+      if (!isNewerVersion(latestVersion, currentVersion)) {
+        return null;
+      }
+
+      final releaseNotes = (rawRelease['body'] as String? ?? '').trim();
+      final htmlUrl =
+          (rawRelease['html_url'] as String? ?? UpdateConfig.releasesPageUrl)
+              .trim();
+
+      return UpdateInfo(
+        currentVersion: currentVersion,
+        latestVersion: latestVersion,
+        tagName: tagName,
+        releaseNotes: releaseNotes.isEmpty
+            ? 'Bu sürüm için not eklenmedi.'
+            : releaseNotes,
+        htmlUrl: htmlUrl,
+        downloadUrl: downloadUrl,
+        assetName: targetAssetName,
+      );
     }
 
-    return UpdateInfo(
-      currentVersion: currentVersion,
-      latestVersion: latestVersion,
-      tagName: tagName,
-      releaseNotes: releaseNotes.isEmpty
-          ? 'Bu sürüm için not eklenmedi.'
-          : releaseNotes,
-      htmlUrl: htmlUrl,
-      downloadUrl: downloadUrl,
-      assetName: targetAssetName,
-    );
+    return null;
   }
 
   /// Güncellemeyi indirir ve platforma uygun kurulumu başlatır.

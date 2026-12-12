@@ -11,6 +11,9 @@ class UpdateConfig {
   static const String latestReleaseApiUrl =
       'https://api.github.com/repos/$repoOwner/$repoName/releases/latest';
 
+  static const String releasesListApiUrl =
+      'https://api.github.com/repos/$repoOwner/$repoName/releases?per_page=10';
+
   static const String releasesPageUrl =
       'https://github.com/$repoOwner/$repoName/releases';
 }
