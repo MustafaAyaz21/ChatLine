@@ -61,6 +61,7 @@ class _PeerSession {
   final String remotePeerId;
   final bool isCaller;
   final String pairKey;
+  final Completer<void> ready = Completer<void>();
 
   RTCPeerConnection? pc;
   RTCRtpSender? audioSender;
@@ -71,6 +72,7 @@ class _PeerSession {
   StreamSubscription<FirebaseSseEvent>? remoteCandidatesSub;
 
   bool remoteDescriptionSet = false;
+  bool renegotiatePending = false;
   int lastHandledOfferCreatedAt = 0;
   int lastHandledAnswerCreatedAt = 0;
 
@@ -78,7 +80,7 @@ class _PeerSession {
   final Set<String> processedCandidateKeys = {};
 
   VoiceConnectionState state = VoiceConnectionState.connecting;
-  MediaStreamTrack? remoteAudioTrack;
+  final Set<MediaStreamTrack> remoteAudioTracks = {};
   MediaStream? remoteCameraStream;
   MediaStream? remoteScreenStream;
   String? remoteCameraStreamId;
@@ -133,6 +135,7 @@ class WebRtcVoiceService {
   final Map<String, _PeerSession> _sessions = {};
   final Map<String, double> _peerVolumes = {};
   final Set<String> _connectingPeers = {};
+  Future<void>? _initAudioFuture;
   Set<String> _speakingPeerIds = {};
   Timer? _speakingTimer;
 
@@ -337,6 +340,9 @@ class WebRtcVoiceService {
         await _createAndSendOffer(session);
       }
     } catch (e) {
+      if (!session.ready.isCompleted) {
+        session.ready.complete();
+      }
       session.state = VoiceConnectionState.failed;
       _emitAggregateState();
       onError?.call('Ses bağlantısı başlatılamadı: $e');
@@ -349,9 +355,8 @@ class WebRtcVoiceService {
   Future<void> setDeafened(bool deafened) async {
     _deafened = deafened;
     for (final entry in _sessions.entries) {
-      final track = entry.value.remoteAudioTrack;
-      if (track != null) {
-        final vol = deafened ? 0.0 : (_peerVolumes[entry.key] ?? 1.0);
+      final vol = deafened ? 0.0 : (_peerVolumes[entry.key] ?? 1.0);
+      for (final track in entry.value.remoteAudioTracks) {
         try {
           await Helper.setVolume(vol, track);
         } catch (_) {}
@@ -368,11 +373,13 @@ class WebRtcVoiceService {
     final clamped = volume.clamp(0.0, 5.0);
     _peerVolumes[remotePeerId] = clamped;
 
-    final track = _sessions[remotePeerId]?.remoteAudioTrack;
-    if (track != null && !_deafened) {
-      try {
-        await Helper.setVolume(clamped, track);
-      } catch (_) {}
+    final tracks = _sessions[remotePeerId]?.remoteAudioTracks;
+    if (tracks != null && !_deafened) {
+      for (final track in tracks) {
+        try {
+          await Helper.setVolume(clamped, track);
+        } catch (_) {}
+      }
     }
   }
 
@@ -397,6 +404,24 @@ class WebRtcVoiceService {
         {'micEnabled': enabled},
       );
     } catch (_) {}
+  }
+
+  /// Başlangıçta (mikrofon açılmadan önce) tercih edilen ses ayarlarını
+  /// eşzamanlı yarış (race) oluşturmadan tanımlar.
+  void configureInitialAudio({
+    String? micDeviceId,
+    String? cameraDeviceId,
+    bool? noiseSuppression,
+    bool? echoCancellation,
+  }) {
+    if (micDeviceId != null && micDeviceId.isNotEmpty) {
+      _selectedMicDeviceId = micDeviceId;
+    }
+    if (cameraDeviceId != null && cameraDeviceId.isNotEmpty) {
+      _selectedCameraDeviceId = cameraDeviceId;
+    }
+    if (noiseSuppression != null) _noiseSuppression = noiseSuppression;
+    if (echoCancellation != null) _echoCancellation = echoCancellation;
   }
 
   /// Kullanılabilir kamera (`videoinput`) cihazlarını listeler.
@@ -515,19 +540,26 @@ class WebRtcVoiceService {
     if (_localAudioTrack == null) return true;
 
     try {
-      final constraints = <String, dynamic>{
-        'audio': {
-          'echoCancellation': _echoCancellation,
-          'noiseSuppression': _noiseSuppression,
-          'autoGainControl': true,
-          'channelCount': 1,
-          if (_selectedMicDeviceId != null && _selectedMicDeviceId!.isNotEmpty)
-            'deviceId': {'exact': _selectedMicDeviceId},
-        },
-        'video': false,
+      final micId = _selectedMicDeviceId;
+      if (Platform.isWindows && micId != null && micId.isNotEmpty) {
+        try {
+          await Helper.selectAudioInput(micId);
+        } catch (_) {}
+      }
+
+      final audioConstraints = <String, dynamic>{
+        'echoCancellation': _echoCancellation,
+        'noiseSuppression': _noiseSuppression,
+        'autoGainControl': true,
+        'channelCount': 1,
+        if (!Platform.isWindows && micId != null && micId.isNotEmpty)
+          'deviceId': {'exact': micId},
       };
 
-      final newStream = await navigator.mediaDevices.getUserMedia(constraints);
+      final newStream = await navigator.mediaDevices.getUserMedia({
+        'audio': audioConstraints,
+        'video': false,
+      });
       final newTracks = newStream.getAudioTracks();
       if (newTracks.isEmpty) {
         await _disposeStream(newStream);
@@ -574,14 +606,25 @@ class WebRtcVoiceService {
     _selectedMicDeviceId = deviceId;
 
     try {
-      final newStream = await navigator.mediaDevices.getUserMedia({
-        'audio': {
+      if (Platform.isWindows) {
+        await Helper.selectAudioInput(deviceId);
+      }
+
+      final audioConstraints = <String, dynamic>{
+        'echoCancellation': _echoCancellation,
+        'noiseSuppression': _noiseSuppression,
+        'autoGainControl': true,
+        'channelCount': 1,
+        if (Platform.isWindows)
+          'optional': [
+            {'sourceId': deviceId},
+          ]
+        else
           'deviceId': {'exact': deviceId},
-          'echoCancellation': _echoCancellation,
-          'noiseSuppression': _noiseSuppression,
-          'autoGainControl': true,
-          'channelCount': 1,
-        },
+      };
+
+      final newStream = await navigator.mediaDevices.getUserMedia({
+        'audio': audioConstraints,
         'video': false,
       });
 
@@ -967,6 +1010,36 @@ class WebRtcVoiceService {
       return;
     }
 
+    // Eşzamanlı çağrılarda aynı mikrofonu iki kez açmayı engelle.
+    final pending = _initAudioFuture;
+    if (pending != null) {
+      await pending;
+      if (_localAudioTrack != null) {
+        _localAudioTrack!.enabled = _micEnabled;
+      }
+      return;
+    }
+
+    final future = _openLocalAudioOnce();
+    _initAudioFuture = future;
+    try {
+      await future;
+    } finally {
+      _initAudioFuture = null;
+    }
+  }
+
+  Future<void> _openLocalAudioOnce() async {
+    final micId = _selectedMicDeviceId;
+
+    // flutter_webrtc 0.12.x Windows'ta deviceId {'exact': ...} yok sayar;
+    // gerçek giriş cihazını getUserMedia öncesi selectAudioInput ile seç.
+    if (Platform.isWindows && micId != null && micId.isNotEmpty) {
+      try {
+        await Helper.selectAudioInput(micId);
+      } catch (_) {}
+    }
+
     final baseAudio = <String, dynamic>{
       'echoCancellation': _echoCancellation,
       'noiseSuppression': _noiseSuppression,
@@ -975,17 +1048,34 @@ class WebRtcVoiceService {
     };
 
     MediaStream stream;
-    if (_selectedMicDeviceId != null && _selectedMicDeviceId!.isNotEmpty) {
+    if (!Platform.isWindows && micId != null && micId.isNotEmpty) {
       try {
         stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
           'audio': {
             ...baseAudio,
-            'deviceId': {'exact': _selectedMicDeviceId},
+            'deviceId': {'exact': micId},
           },
           'video': false,
         });
       } catch (_) {
-        // Seçili cihaz bağlantısı kesildiyse varsayılan mikrofona düş.
+        _selectedMicDeviceId = null;
+        stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+          'audio': baseAudio,
+          'video': false,
+        });
+      }
+    } else if (Platform.isWindows && micId != null && micId.isNotEmpty) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+          'audio': {
+            ...baseAudio,
+            'optional': [
+              {'sourceId': micId},
+            ],
+          },
+          'video': false,
+        });
+      } catch (_) {
         _selectedMicDeviceId = null;
         stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
           'audio': baseAudio,
@@ -1016,38 +1106,16 @@ class WebRtcVoiceService {
   }
 
   Future<void> _createPeerConnectionForSession(_PeerSession session) async {
+    await _initLocalAudio();
     final config = await _iceServerService.buildRtcConfiguration();
     final pc = await createPeerConnection(config);
-    session.pc = pc;
 
-    final audioStream = _localAudioStream;
-    final audioTrack = _localAudioTrack;
-    if (audioStream != null && audioTrack != null) {
-      session.audioSender = await pc.addTrack(audioTrack, audioStream);
-    }
-
-    final camStream = _localCameraStream;
-    if (camStream != null && _camEnabled) {
-      final camTracks = camStream.getVideoTracks();
-      if (camTracks.isNotEmpty) {
-        session.cameraSender = await pc.addTrack(camTracks.first, camStream);
-      }
-    }
-
-    final screenStream = _localScreenStream;
-    if (screenStream != null && _isScreenSharing) {
-      session.screenSenders.clear();
-      for (final screenTrack in screenStream.getTracks()) {
-        final sender = await pc.addTrack(screenTrack, screenStream);
-        session.screenSenders.add(sender);
-      }
-    }
-
+    // Event dinleyicilerini addTrack'ten önce bağla.
     pc.onTrack = (RTCTrackEvent event) {
       if (_disposed) return;
 
       if (event.track.kind == 'audio') {
-        session.remoteAudioTrack = event.track;
+        session.remoteAudioTracks.add(event.track);
         final vol = _deafened ? 0.0 : (_peerVolumes[session.remotePeerId] ?? 1.0);
         unawaited(
           Helper.setVolume(vol, event.track).catchError((_) {}),
@@ -1151,6 +1219,36 @@ class WebRtcVoiceService {
         _emitAggregateState();
       }
     };
+
+    // Tüm yerel ses/kamera/ekran izleri eklendikten sonra session.pc'yi yayınla
+    // ve ready kilidini aç (offer gelirse sessiz answer oluşmasını engeller).
+    final audioStream = _localAudioStream;
+    final audioTrack = _localAudioTrack;
+    if (audioStream != null && audioTrack != null) {
+      session.audioSender = await pc.addTrack(audioTrack, audioStream);
+    }
+
+    final camStream = _localCameraStream;
+    if (camStream != null && _camEnabled) {
+      final camTracks = camStream.getVideoTracks();
+      if (camTracks.isNotEmpty) {
+        session.cameraSender = await pc.addTrack(camTracks.first, camStream);
+      }
+    }
+
+    final screenStream = _localScreenStream;
+    if (screenStream != null && _isScreenSharing) {
+      session.screenSenders.clear();
+      for (final screenTrack in screenStream.getTracks()) {
+        final sender = await pc.addTrack(screenTrack, screenStream);
+        session.screenSenders.add(sender);
+      }
+    }
+
+    session.pc = pc;
+    if (!session.ready.isCompleted) {
+      session.ready.complete();
+    }
   }
 
   void _listenToSessionSignaling(_PeerSession session) {
@@ -1213,9 +1311,11 @@ class WebRtcVoiceService {
     final pc = session.pc;
     if (pc == null || _disposed) return;
 
-    // Çakışmayı (glare) önlemek için yalnızca kararlı (stable) durumda offer gönder.
+    // Çakışmayı (glare) önlemek için yalnızca kararlı (stable) durumda offer gönder;
+    // aksi halde bekleyen yeniden müzakere bayrağını işaretle.
     if (pc.signalingState != null &&
         pc.signalingState != RTCSignalingState.RTCSignalingStateStable) {
+      session.renegotiatePending = true;
       return;
     }
 
@@ -1257,11 +1357,15 @@ class WebRtcVoiceService {
 
     final sdp = offerMap['sdp'];
     final type = offerMap['type'];
-    final pc = session.pc;
-    if (sdp is! String || type is! String || pc == null) return;
+    if (sdp is! String || type is! String) return;
 
     final previous = session.lastHandledOfferCreatedAt;
     session.lastHandledOfferCreatedAt = createdAt == 0 ? 1 : createdAt;
+
+    // addTrack tamamlanmadan offer işlenirse sessiz answer oluşmasını engelle.
+    await session.ready.future;
+    final pc = session.pc;
+    if (_disposed || pc == null) return;
 
     try {
       if (!session.remoteDescriptionSet) {
@@ -1355,6 +1459,11 @@ class WebRtcVoiceService {
       await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
       session.remoteDescriptionSet = true;
       await _flushPendingCandidates(session);
+
+      if (session.renegotiatePending) {
+        session.renegotiatePending = false;
+        unawaited(_renegotiateOffer(session));
+      }
     } catch (e) {
       session.lastHandledAnswerCreatedAt = previous;
       session.state = VoiceConnectionState.failed;
@@ -1690,9 +1799,12 @@ class WebRtcVoiceService {
 
     final pc = session.pc;
     session.pc = null;
+    if (!session.ready.isCompleted) {
+      session.ready.complete();
+    }
     session.audioSender = null;
     session.cameraSender = null;
-    session.remoteAudioTrack = null;
+    session.remoteAudioTracks.clear();
     session.screenSenders.clear();
 
     if (session.remoteCameraStream != null) {

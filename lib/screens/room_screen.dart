@@ -444,19 +444,12 @@ class _RoomScreenState extends State<RoomScreen>
     final savedNoise = prefs.getBool(_prefNoiseKey) ?? true;
     final savedEcho = prefs.getBool(_prefEchoKey) ?? true;
 
-    unawaited(
-      _voiceService.setAudioProcessing(
-        noiseSuppression: savedNoise,
-        echoCancellation: savedEcho,
-      ),
+    _voiceService.configureInitialAudio(
+      micDeviceId: savedMicId,
+      cameraDeviceId: savedCamId,
+      noiseSuppression: savedNoise,
+      echoCancellation: savedEcho,
     );
-
-    if (savedMicId != null && savedMicId.isNotEmpty) {
-      unawaited(_voiceService.setAudioInputDevice(savedMicId));
-    }
-    if (savedCamId != null && savedCamId.isNotEmpty) {
-      unawaited(_voiceService.setVideoInputDevice(savedCamId));
-    }
     if (savedOutId != null && savedOutId.isNotEmpty) {
       unawaited(_voiceService.setAudioOutputDevice(savedOutId));
     }
