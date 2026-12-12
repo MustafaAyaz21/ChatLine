@@ -144,6 +144,7 @@ class _RoomScreenState extends State<RoomScreen>
 
   VoiceConnectionState _voiceState = VoiceConnectionState.idle;
   ConnectionStats _stats = ConnectionStats.empty;
+  Set<String> _speakingPeerIds = const {};
   WatchPartyState? _remoteWatchPartyState;
 
   bool _micEnabled = true;
@@ -192,23 +193,35 @@ class _RoomScreenState extends State<RoomScreen>
       },
       onLocalCameraStreamChanged: (stream) {
         if (!mounted) return;
-        _localCameraRenderer.srcObject = stream;
-        setState(() {
-          _hasLocalCamera = stream != null;
-          _camEnabled = stream != null;
-        });
+        unawaited(() async {
+          if (!_renderersReady) {
+            await _localCameraRenderer.initialize();
+          }
+          _localCameraRenderer.srcObject = stream;
+          if (!mounted) return;
+          setState(() {
+            _hasLocalCamera = stream != null;
+            _camEnabled = stream != null;
+          });
+        }());
       },
       onRemoteCameraStreamsChanged: (streams) {
         unawaited(_syncRemoteCameraRenderers(streams));
       },
       onLocalScreenStreamChanged: (stream) {
         if (!mounted) return;
-        _localScreenRenderer.srcObject = stream;
-        setState(() {
-          _hasLocalScreen = stream != null;
-          _screenShareEnabled = stream != null;
-        });
-        _resetAutoHideTimer();
+        unawaited(() async {
+          if (!_renderersReady) {
+            await _localScreenRenderer.initialize();
+          }
+          _localScreenRenderer.srcObject = stream;
+          if (!mounted) return;
+          setState(() {
+            _hasLocalScreen = stream != null;
+            _screenShareEnabled = stream != null;
+          });
+          _resetAutoHideTimer();
+        }());
       },
       onRemoteScreenStreamsChanged: (streams) {
         if (!mounted) return;
@@ -232,6 +245,10 @@ class _RoomScreenState extends State<RoomScreen>
       onStatsUpdated: (stats) {
         if (!mounted) return;
         setState(() => _stats = stats);
+      },
+      onSpeakingPeersChanged: (speakingIds) {
+        if (!mounted) return;
+        setState(() => _speakingPeerIds = speakingIds);
       },
     );
 
@@ -276,9 +293,9 @@ class _RoomScreenState extends State<RoomScreen>
 
     unawaited(_loadLocalPreferences());
     unawaited(_initRenderers());
-    unawaited(_initializeRoom());
     unawaited(_initUpdateChecker());
-    unawaited(BackgroundService.startCallService(widget.roomCode));
+    _startListening();
+    unawaited(_initializePermissionsAndServices());
   }
 
   Future<void> _loadLocalPreferences() async {
@@ -408,10 +425,15 @@ class _RoomScreenState extends State<RoomScreen>
     }
   }
 
-  Future<void> _initializeRoom() async {
+  /// İzinleri sıralı olarak ister (Android'de iki izin penceresi aynı anda
+  /// açıldığında birinin iptal olmasını önler).
+  Future<void> _initializePermissionsAndServices() async {
     await _ensureMicrophonePermission();
     if (!mounted || _isLeaving) return;
-    _startListening();
+
+    _syncVoiceConnection();
+
+    await BackgroundService.startCallService(widget.roomCode);
   }
 
   Future<void> _ensureMicrophonePermission() async {
@@ -420,8 +442,18 @@ class _RoomScreenState extends State<RoomScreen>
       return;
     }
 
-    final status = await Permission.microphone.request();
-    _micPermissionGranted = status.isGranted;
+    try {
+      final current = await Permission.microphone.status;
+      if (current.isGranted) {
+        _micPermissionGranted = true;
+        return;
+      }
+
+      final status = await Permission.microphone.request();
+      _micPermissionGranted = status.isGranted;
+    } catch (_) {
+      _micPermissionGranted = false;
+    }
 
     if (!mounted) return;
     if (!_micPermissionGranted) {
@@ -490,6 +522,9 @@ class _RoomScreenState extends State<RoomScreen>
   }
 
   void _startListening() {
+    // SSE bağlantısı kurulmadan önce mevcut katılımcıları anında yükle.
+    unawaited(_fetchParticipantsOnce());
+
     _sseSubscription = _rtdb.listen(_participantsPath).listen(
       (event) {
         if (!mounted) return;
@@ -498,6 +533,22 @@ class _RoomScreenState extends State<RoomScreen>
       },
       onError: (_) {},
     );
+  }
+
+  Future<void> _fetchParticipantsOnce() async {
+    try {
+      final raw = await _rtdb.get(_participantsPath);
+      if (!mounted || raw is! Map) return;
+      setState(() {
+        raw.forEach((key, value) {
+          if (value is Map) {
+            _participants[key.toString()] =
+                _Participant.fromMap(key.toString(), value);
+          }
+        });
+      });
+      _syncVoiceConnection();
+    } catch (_) {}
   }
 
   void _syncVoiceConnection() {
@@ -1023,7 +1074,7 @@ class _RoomScreenState extends State<RoomScreen>
                 true,
                 avatarBytes: _decodeAvatar(_localAvatarBase64),
                 radius: 40,
-                glow: true,
+                glow: _speakingPeerIds.contains(widget.peerId),
               ),
               const SizedBox(width: 20),
               FadeTransition(
@@ -1086,6 +1137,7 @@ class _RoomScreenState extends State<RoomScreen>
         isLocal: true,
         online: true,
         micEnabled: _micEnabled,
+        isSpeaking: _speakingPeerIds.contains(widget.peerId),
         avatarBytes: _decodeAvatar(_localAvatarBase64),
         camRenderer: _hasLocalCamera ? _localCameraRenderer : null,
       ),
@@ -1095,6 +1147,7 @@ class _RoomScreenState extends State<RoomScreen>
           isLocal: false,
           online: p.online,
           micEnabled: p.micEnabled,
+          isSpeaking: _speakingPeerIds.contains(p.peerId),
           avatarBytes: p.avatarBytes,
           camRenderer: _remoteCameraRenderers[p.peerId],
         ),
@@ -1135,6 +1188,7 @@ class _RoomScreenState extends State<RoomScreen>
     required bool isLocal,
     required bool online,
     required bool micEnabled,
+    required bool isSpeaking,
     Uint8List? avatarBytes,
     RTCVideoRenderer? camRenderer,
   }) {
@@ -1143,16 +1197,28 @@ class _RoomScreenState extends State<RoomScreen>
         camRenderer.srcObject != null;
 
     if (hasVideo) {
-      return Container(
+      return AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
         decoration: BoxDecoration(
           color: Colors.black,
           borderRadius: BorderRadius.circular(18),
           border: Border.all(
-            color: isLocal
-                ? ChatLineColors.orange.withValues(alpha: 0.7)
-                : ChatLineColors.border,
-            width: 1.5,
+            color: isSpeaking
+                ? ChatLineColors.orange
+                : (isLocal
+                    ? ChatLineColors.orange.withValues(alpha: 0.45)
+                    : ChatLineColors.border),
+            width: isSpeaking ? 2.4 : 1.5,
           ),
+          boxShadow: isSpeaking
+              ? [
+                  BoxShadow(
+                    color: ChatLineColors.orange.withValues(alpha: 0.42),
+                    blurRadius: 20,
+                    spreadRadius: 1,
+                  ),
+                ]
+              : null,
         ),
         clipBehavior: Clip.antiAlias,
         child: Stack(
@@ -1201,17 +1267,28 @@ class _RoomScreenState extends State<RoomScreen>
       );
     }
 
-    return Container(
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
         color: ChatLineColors.surfaceCard,
         borderRadius: BorderRadius.circular(18),
         border: Border.all(
-          color: isLocal
-              ? ChatLineColors.orange.withValues(alpha: 0.65)
-              : ChatLineColors.border,
-          width: 1.4,
+          color: isSpeaking
+              ? ChatLineColors.orange
+              : (isLocal
+                  ? ChatLineColors.orange.withValues(alpha: 0.45)
+                  : ChatLineColors.border),
+          width: isSpeaking ? 2.2 : 1.4,
         ),
+        boxShadow: isSpeaking
+            ? [
+                BoxShadow(
+                  color: ChatLineColors.orange.withValues(alpha: 0.35),
+                  blurRadius: 22,
+                ),
+              ]
+            : null,
       ),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -1222,7 +1299,7 @@ class _RoomScreenState extends State<RoomScreen>
             online,
             avatarBytes: avatarBytes,
             radius: 36,
-            glow: isLocal && micEnabled,
+            glow: isSpeaking,
           ),
           const SizedBox(height: 14),
           Text(
@@ -1327,7 +1404,7 @@ class _RoomScreenState extends State<RoomScreen>
           name: 'Sen',
           renderer: _localCameraRenderer,
           mirror: true,
-          speaking: _micEnabled,
+          speaking: _speakingPeerIds.contains(widget.peerId),
         ),
       for (final p in remotes)
         if (_remoteCameraRenderers[p.peerId]?.srcObject != null)
@@ -1335,7 +1412,7 @@ class _RoomScreenState extends State<RoomScreen>
             name: p.name,
             renderer: _remoteCameraRenderers[p.peerId]!,
             mirror: false,
-            speaking: p.micEnabled,
+            speaking: _speakingPeerIds.contains(p.peerId),
           ),
     ];
 
@@ -1564,6 +1641,7 @@ class _RoomScreenState extends State<RoomScreen>
               icon: _micEnabled ? Icons.mic_rounded : Icons.mic_off_rounded,
               tooltip: _micEnabled ? 'Mikrofonu kapat' : 'Mikrofonu aç',
               selected: _micEnabled,
+              glow: _speakingPeerIds.contains(widget.peerId),
               danger: !_micEnabled,
               onTap: () => unawaited(_toggleMicrophone()),
             ),
@@ -2242,6 +2320,7 @@ class _DockIconBtn extends StatelessWidget {
     required this.icon,
     required this.tooltip,
     this.selected = false,
+    this.glow = false,
     this.danger = false,
     required this.onTap,
   });
@@ -2250,6 +2329,7 @@ class _DockIconBtn extends StatelessWidget {
   final IconData icon;
   final String tooltip;
   final bool selected;
+  final bool glow;
   final bool danger;
   final VoidCallback onTap;
 
@@ -2257,9 +2337,11 @@ class _DockIconBtn extends StatelessWidget {
   Widget build(BuildContext context) {
     final bgColor = danger
         ? ChatLineColors.danger.withValues(alpha: 0.22)
-        : (selected
-            ? ChatLineColors.orange.withValues(alpha: 0.16)
-            : Colors.white.withValues(alpha: 0.06));
+        : (glow
+            ? ChatLineColors.orange.withValues(alpha: 0.32)
+            : (selected
+                ? ChatLineColors.orange.withValues(alpha: 0.16)
+                : Colors.white.withValues(alpha: 0.06)));
     final fgColor = danger
         ? const Color(0xFFFF8E91)
         : (selected ? ChatLineColors.orange : ChatLineColors.textPrimary);
@@ -2272,7 +2354,8 @@ class _DockIconBtn extends StatelessWidget {
         child: InkWell(
           onTap: onTap,
           customBorder: const CircleBorder(),
-          child: Container(
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 160),
             width: size,
             height: size,
             decoration: BoxDecoration(
@@ -2280,10 +2363,22 @@ class _DockIconBtn extends StatelessWidget {
               border: Border.all(
                 color: danger
                     ? ChatLineColors.danger.withValues(alpha: 0.45)
-                    : (selected
-                        ? ChatLineColors.orange.withValues(alpha: 0.45)
-                        : Colors.transparent),
+                    : (glow
+                        ? ChatLineColors.orange
+                        : (selected
+                            ? ChatLineColors.orange.withValues(alpha: 0.45)
+                            : Colors.transparent)),
+                width: glow ? 2.2 : 1,
               ),
+              boxShadow: glow
+                  ? [
+                      BoxShadow(
+                        color: ChatLineColors.orange.withValues(alpha: 0.55),
+                        blurRadius: 14,
+                        spreadRadius: 1,
+                      ),
+                    ]
+                  : null,
             ),
             child: Icon(icon, size: size * 0.46, color: fgColor),
           ),

@@ -92,6 +92,7 @@ class WebRtcVoiceService {
     this.onLocalCameraStreamChanged,
     this.onRemoteCameraStreamsChanged,
     this.onStatsUpdated,
+    this.onSpeakingPeersChanged,
   }) : _iceServerService = iceServerService ?? IceServerService();
 
   final String roomCode;
@@ -114,9 +115,12 @@ class WebRtcVoiceService {
   final void Function(Map<String, MediaStream> streams)?
       onRemoteCameraStreamsChanged;
   final void Function(ConnectionStats stats)? onStatsUpdated;
+  final void Function(Set<String> speakingPeerIds)? onSpeakingPeersChanged;
 
   final Map<String, _PeerSession> _sessions = {};
   final Set<String> _connectingPeers = {};
+  Set<String> _speakingPeerIds = {};
+  Timer? _speakingTimer;
 
   MediaStream? _localAudioStream;
   MediaStreamTrack? _localAudioTrack;
@@ -180,8 +184,10 @@ class WebRtcVoiceService {
 
     if (next == VoiceConnectionState.connected) {
       _startStatsPolling();
+      _startSpeakingPolling();
     } else if (_sessions.isEmpty) {
       _stopStatsPolling();
+      _stopSpeakingPolling();
     }
   }
 
@@ -244,18 +250,39 @@ class WebRtcVoiceService {
     session.remoteCameraStreamId = cameraStreamId;
     session.remoteScreenStreamId = screenStreamId;
 
+    var camChanged = false;
+    var screenChanged = false;
+
+    // Eğer stream ID SDP'den sonra ulaştıysa yanlış sınıflandırılmış akışı düzelt.
+    if (cameraStreamId != null &&
+        session.remoteScreenStream?.id == cameraStreamId) {
+      session.remoteCameraStream = session.remoteScreenStream;
+      session.remoteScreenStream = null;
+      camChanged = true;
+      screenChanged = true;
+    } else if (screenStreamId != null &&
+        session.remoteCameraStream?.id == screenStreamId) {
+      session.remoteScreenStream = session.remoteCameraStream;
+      session.remoteCameraStream = null;
+      camChanged = true;
+      screenChanged = true;
+    }
+
     if (cameraStreamId == null &&
         prevCamId != null &&
         session.remoteCameraStream != null) {
       session.remoteCameraStream = null;
-      _emitRemoteCameraStreams();
+      camChanged = true;
     }
     if (screenStreamId == null &&
         prevScreenId != null &&
         session.remoteScreenStream != null) {
       session.remoteScreenStream = null;
-      _emitRemoteScreenStreams();
+      screenChanged = true;
     }
+
+    if (camChanged) _emitRemoteCameraStreams();
+    if (screenChanged) _emitRemoteScreenStreams();
   }
 
   Future<void> _connectToPeer(String remotePeerId) async {
@@ -395,6 +422,16 @@ class WebRtcVoiceService {
       _localCameraStream = stream;
       _camEnabled = true;
 
+      // Kendi kamera görüntüsünü bekletmeden hemen arayüzde göster.
+      onLocalCameraStreamChanged?.call(stream);
+
+      try {
+        await _rtdb.patch(
+          'rooms/$roomCode/participants/$localPeerId',
+          {'camEnabled': true, 'camStreamId': stream.id},
+        );
+      } catch (_) {}
+
       for (final session in _sessions.values) {
         final pc = session.pc;
         if (pc != null) {
@@ -404,15 +441,6 @@ class WebRtcVoiceService {
           await _renegotiateOffer(session);
         }
       }
-
-      onLocalCameraStreamChanged?.call(stream);
-
-      try {
-        await _rtdb.patch(
-          'rooms/$roomCode/participants/$localPeerId',
-          {'camEnabled': true, 'camStreamId': stream.id},
-        );
-      } catch (_) {}
 
       return true;
     } catch (e) {
@@ -514,10 +542,7 @@ class WebRtcVoiceService {
         track.onEnded = () => unawaited(stopScreenShare());
       }
 
-      for (final session in _sessions.values) {
-        await _attachScreenStreamToSession(session, stream);
-      }
-
+      // Yerel paylaşım önizlemesini hemen aç ve streamId'yi önce bildir.
       onLocalScreenStreamChanged?.call(stream);
 
       try {
@@ -526,6 +551,10 @@ class WebRtcVoiceService {
           {'screenSharing': true, 'screenStreamId': stream.id},
         );
       } catch (_) {}
+
+      for (final session in _sessions.values) {
+        await _attachScreenStreamToSession(session, stream);
+      }
 
       return true;
     } catch (e) {
@@ -612,6 +641,12 @@ class WebRtcVoiceService {
 
     _localAudioTrack = audioTracks.first;
     _localAudioTrack!.enabled = _micEnabled;
+
+    if (Platform.isAndroid) {
+      try {
+        await Helper.setSpeakerphoneOn(true);
+      } catch (_) {}
+    }
   }
 
   Future<void> _createPeerConnectionForSession(_PeerSession session) async {
@@ -992,6 +1027,68 @@ class WebRtcVoiceService {
     } catch (_) {}
   }
 
+  void _startSpeakingPolling() {
+    if (_speakingTimer != null) return;
+    _speakingTimer = Timer.periodic(
+      const Duration(milliseconds: 250),
+      (_) => unawaited(_pollSpeakingLevels()),
+    );
+  }
+
+  void _stopSpeakingPolling() {
+    _speakingTimer?.cancel();
+    _speakingTimer = null;
+    if (_speakingPeerIds.isNotEmpty) {
+      _speakingPeerIds = {};
+      onSpeakingPeersChanged?.call(const {});
+    }
+  }
+
+  Future<void> _pollSpeakingLevels() async {
+    if (_disposed || _sessions.isEmpty) return;
+
+    const threshold = 0.035;
+    final nextSpeaking = <String>{};
+
+    for (final session in List<_PeerSession>.from(_sessions.values)) {
+      final pc = session.pc;
+      if (pc == null) continue;
+      try {
+        final reports = await pc.getStats();
+        for (final report in reports) {
+          final values = report.values;
+          final type = report.type;
+
+          // Yerel mikrofon ses seviyesi
+          if (_micEnabled &&
+              type == 'media-source' &&
+              values['kind'] == 'audio') {
+            final level = _asDouble(values['audioLevel']) ?? 0;
+            if (level > threshold) {
+              nextSpeaking.add(localPeerId);
+            }
+          }
+
+          // Karşı taraf ses seviyesi
+          if (type == 'inbound-rtp' &&
+              (values['kind'] == 'audio' || values['mediaType'] == 'audio')) {
+            final level = _asDouble(values['audioLevel']) ?? 0;
+            if (level > threshold) {
+              nextSpeaking.add(session.remotePeerId);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final changed = nextSpeaking.length != _speakingPeerIds.length ||
+        !nextSpeaking.containsAll(_speakingPeerIds);
+    if (changed && !_disposed) {
+      _speakingPeerIds = nextSpeaking;
+      onSpeakingPeersChanged?.call(Set<String>.unmodifiable(nextSpeaking));
+    }
+  }
+
   void _startStatsPolling() {
     if (_statsTimer != null) return;
     _lastBytesSent = 0;
@@ -1226,6 +1323,7 @@ class WebRtcVoiceService {
     _disposed = true;
 
     _stopStatsPolling();
+    _stopSpeakingPolling();
 
     _camEnabled = false;
     final camStream = _localCameraStream;
