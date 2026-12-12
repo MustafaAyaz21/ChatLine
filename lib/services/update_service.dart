@@ -1,0 +1,266 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+import 'package:open_filex/open_filex.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider/path_provider.dart';
+
+import '../config/update_config.dart';
+
+/// GitHub Releases üzerinden bulunan yeni sürüm bilgisi.
+class UpdateInfo {
+  const UpdateInfo({
+    required this.currentVersion,
+    required this.latestVersion,
+    required this.tagName,
+    required this.releaseNotes,
+    required this.htmlUrl,
+    this.downloadUrl,
+    this.assetName,
+  });
+
+  final String currentVersion;
+  final String latestVersion;
+  final String tagName;
+  final String releaseNotes;
+  final String htmlUrl;
+  final String? downloadUrl;
+  final String? assetName;
+
+  bool get canAutoInstall => downloadUrl != null && assetName != null;
+}
+
+/// GitHub Releases API tabanlı sürüm kontrol, indirme ve kurulum servisi.
+class UpdateService {
+  UpdateService({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+
+  /// Uygulamanın yüklü sürüm bilgisini döndürür (ör. `1.0.0`).
+  Future<String> getCurrentVersion() async {
+    final info = await PackageInfo.fromPlatform();
+    return info.version;
+  }
+
+  /// GitHub Releases üzerindeki en son sürümü kontrol eder.
+  /// Yeni sürüm varsa [UpdateInfo], yoksa `null` döndürür.
+  Future<UpdateInfo?> checkForUpdate() async {
+    final currentVersion = await getCurrentVersion();
+
+    final response = await _client
+        .get(
+          Uri.parse(UpdateConfig.latestReleaseApiUrl),
+          headers: const {
+            'Accept': 'application/vnd.github+json',
+            'User-Agent': 'ChatLine-App',
+          },
+        )
+        .timeout(const Duration(seconds: 10));
+
+    // Henüz hiç release yayınlanmamışsa (404) sessizce güncel kabul et.
+    if (response.statusCode == 404) return null;
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw UpdateException(
+        'Güncelleme kontrolü başarısız (HTTP ${response.statusCode}).',
+      );
+    }
+
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    final tagName = (decoded['tag_name'] as String? ?? '').trim();
+    if (tagName.isEmpty) return null;
+
+    final latestVersion = _stripVersionPrefix(tagName);
+    if (!isNewerVersion(latestVersion, currentVersion)) {
+      return null;
+    }
+
+    final releaseNotes = (decoded['body'] as String? ?? '').trim();
+    final htmlUrl =
+        (decoded['html_url'] as String? ?? UpdateConfig.releasesPageUrl).trim();
+
+    final targetAssetName = Platform.isAndroid
+        ? UpdateConfig.androidAssetName
+        : (Platform.isWindows ? UpdateConfig.windowsAssetName : null);
+
+    String? downloadUrl;
+    final assets = decoded['assets'];
+    if (targetAssetName != null && assets is List) {
+      for (final asset in assets) {
+        if (asset is Map && asset['name'] == targetAssetName) {
+          downloadUrl = asset['browser_download_url'] as String?;
+          break;
+        }
+      }
+    }
+
+    return UpdateInfo(
+      currentVersion: currentVersion,
+      latestVersion: latestVersion,
+      tagName: tagName,
+      releaseNotes: releaseNotes.isEmpty
+          ? 'Bu sürüm için not eklenmedi.'
+          : releaseNotes,
+      htmlUrl: htmlUrl,
+      downloadUrl: downloadUrl,
+      assetName: targetAssetName,
+    );
+  }
+
+  /// Güncellemeyi indirir ve platforma uygun kurulumu başlatır.
+  Future<void> downloadAndInstall(
+    UpdateInfo info, {
+    void Function(double progress)? onProgress,
+  }) async {
+    final url = info.downloadUrl;
+    final assetName = info.assetName;
+    if (url == null || assetName == null) {
+      throw const UpdateException(
+        'Bu platform için indirme dosyası bu sürümde bulunamadı.',
+      );
+    }
+
+    final tempDir = await getTemporaryDirectory();
+    final targetPath =
+        '${tempDir.path}${Platform.pathSeparator}$assetName';
+    final targetFile = File(targetPath);
+    if (await targetFile.exists()) {
+      await targetFile.delete();
+    }
+
+    final request = http.Request('GET', Uri.parse(url));
+    final streamed = await _client.send(request);
+    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+      throw UpdateException(
+        'Güncelleme dosyası indirilemedi (HTTP ${streamed.statusCode}).',
+      );
+    }
+
+    final totalBytes = streamed.contentLength ?? 0;
+    var receivedBytes = 0;
+    final sink = targetFile.openWrite();
+
+    try {
+      await for (final chunk in streamed.stream) {
+        sink.add(chunk);
+        receivedBytes += chunk.length;
+        if (totalBytes > 0 && onProgress != null) {
+          onProgress((receivedBytes / totalBytes).clamp(0.0, 1.0));
+        }
+      }
+      await sink.flush();
+    } finally {
+      await sink.close();
+    }
+
+    onProgress?.call(1.0);
+
+    if (Platform.isAndroid) {
+      final result = await OpenFilex.open(
+        targetPath,
+        type: 'application/vnd.android.package-archive',
+      );
+      if (result.type != ResultType.done) {
+        throw UpdateException(
+          'APK yükleyicisi açılamadı: ${result.message}',
+        );
+      }
+      return;
+    }
+
+    if (Platform.isWindows) {
+      await _installWindowsZipAndRestart(targetPath);
+      return;
+    }
+
+    throw const UpdateException('Bu platformda otomatik kurulum desteklenmiyor.');
+  }
+
+  /// Windows'ta çalışan uygulamanın kapanmasını bekleyip ZIP'i açar ve yeniden başlatır.
+  Future<void> _installWindowsZipAndRestart(String zipPath) async {
+    final exePath = Platform.resolvedExecutable;
+    final appDir = File(exePath).parent.path;
+    final currentPid = pid;
+    final tempDir = File(zipPath).parent.path;
+    final scriptPath = '$tempDir${Platform.pathSeparator}chatline_update.ps1';
+
+    final escapedZip = zipPath.replaceAll("'", "''");
+    final escapedAppDir = appDir.replaceAll("'", "''");
+    final escapedExe = exePath.replaceAll("'", "''");
+    final escapedScript = scriptPath.replaceAll("'", "''");
+
+    final script = '''
+\$ErrorActionPreference = 'Stop'
+Wait-Process -Id $currentPid -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 600
+Expand-Archive -Path '$escapedZip' -DestinationPath '$escapedAppDir' -Force
+Remove-Item -Path '$escapedZip' -Force -ErrorAction SilentlyContinue
+Start-Process -FilePath '$escapedExe'
+Remove-Item -Path '$escapedScript' -Force -ErrorAction SilentlyContinue
+''';
+
+    await File(scriptPath).writeAsString(script, flush: true);
+
+    await Process.start(
+      'powershell.exe',
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-WindowStyle',
+        'Hidden',
+        '-File',
+        scriptPath,
+      ],
+      mode: ProcessStartMode.detached,
+    );
+
+    exit(0);
+  }
+
+  /// `v1.2.3` veya `1.2.3+1` gibi sürümleri karşılaştırır.
+  static bool isNewerVersion(String latest, String current) {
+    final latestParts = _parseVersionParts(latest);
+    final currentParts = _parseVersionParts(current);
+
+    for (var i = 0; i < 3; i++) {
+      if (latestParts[i] > currentParts[i]) return true;
+      if (latestParts[i] < currentParts[i]) return false;
+    }
+    return false;
+  }
+
+  static String _stripVersionPrefix(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.startsWith('v') || trimmed.startsWith('V')) {
+      return trimmed.substring(1);
+    }
+    return trimmed;
+  }
+
+  static List<int> _parseVersionParts(String version) {
+    final clean = _stripVersionPrefix(version).split('+').first.split('-').first;
+    final segments = clean.split('.');
+    return List.generate(
+      3,
+      (index) => index < segments.length
+          ? (int.tryParse(segments[index]) ?? 0)
+          : 0,
+    );
+  }
+
+  void dispose() {
+    _client.close();
+  }
+}
+
+/// Güncelleme kontrolü veya kurulumunda oluşan hata.
+class UpdateException implements Exception {
+  const UpdateException(this.message);
+  final String message;
+
+  @override
+  String toString() => message;
+}

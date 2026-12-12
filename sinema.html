@@ -1,0 +1,1095 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>chatline — Sinema Teması</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #17131A;
+      --surface: #241E27;
+      --surface-elevated: #2F2733;
+      --text: #FFF4EC;
+      --muted: #B9A8B2;
+      --border: rgba(255, 244, 236, 0.1);
+      --orange: #FF7A1A;
+      --orange-soft: #FFB36B;
+      --on-orange: #1D1107;
+      --danger: #E5484D;
+      --online: #34C77B;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Sora', system-ui, sans-serif;
+      background: #0F0C11;
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px;
+      gap: 12px;
+    }
+
+    /* Önizleme kontrol şeridi (uygulama dışı) */
+    .preview-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: #1C161F;
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+    }
+    .preview-group {
+      display: flex;
+      gap: 4px;
+      background: #120E14;
+      padding: 3px;
+      border-radius: 999px;
+    }
+    .preview-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    .preview-btn.active {
+      background: var(--orange);
+      color: var(--on-orange);
+      font-weight: 600;
+    }
+
+    /* Uygulama Çerçevesi */
+    .app-frame {
+      width: 100%;
+      max-width: 1180px;
+      height: 690px;
+      background: var(--bg);
+      border-radius: 22px;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      position: relative;
+      box-shadow: 0 30px 70px rgba(0, 0, 0, 0.55);
+      transition: max-width 0.35s ease, height 0.35s ease;
+    }
+    .app-frame.mobile {
+      max-width: 390px;
+      height: 780px;
+      border-radius: 34px;
+      border-width: 6px;
+      border-color: #2A222E;
+    }
+    /* Yatay (tam ekran sinema) modu */
+    .app-frame.mobile.landscape {
+      max-width: 820px;
+      height: 410px;
+      border-radius: 28px;
+    }
+    .app-frame:not(.mobile).landscape {
+      max-width: 100%;
+      height: calc(100vh - 88px);
+      min-height: 520px;
+      border-radius: 14px;
+    }
+
+    .stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background:
+        radial-gradient(circle at 50% 45%, rgba(255, 122, 26, 0.08), transparent 55%),
+        var(--bg);
+      overflow: hidden;
+    }
+
+    /* Bekleme durumu */
+    .waiting-view {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+      text-align: center;
+      padding: 24px;
+      max-width: 420px;
+    }
+    .waiting-avatars {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+    }
+    .avatar-circle {
+      width: 82px;
+      height: 82px;
+      border-radius: 50%;
+      background: var(--surface);
+      border: 2px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 28px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .avatar-circle.speaking {
+      border-color: var(--orange);
+      box-shadow: 0 0 0 5px rgba(255, 122, 26, 0.22), 0 0 28px rgba(255, 122, 26, 0.35);
+    }
+    .avatar-circle.empty {
+      border-style: dashed;
+      color: var(--muted);
+      animation: breathe 2.2s ease-in-out infinite;
+    }
+    @keyframes breathe {
+      0%, 100% { opacity: 0.45; transform: scale(0.97); }
+      50% { opacity: 1; transform: scale(1); }
+    }
+    .waiting-title { font-size: 22px; font-weight: 600; letter-spacing: -0.02em; }
+    .waiting-sub { font-size: 13.5px; color: var(--muted); line-height: 1.5; }
+
+    /* Paylaşılan ekran (sinema sahnesi) */
+    .screen-share-view {
+      position: absolute;
+      inset: 0;
+      display: none;
+      background: #0D0A0F;
+    }
+    .screen-fake {
+      position: absolute;
+      inset: 0;
+      background:
+        radial-gradient(ellipse at 30% 30%, rgba(255, 150, 75, 0.16), transparent 45%),
+        radial-gradient(ellipse at 72% 68%, rgba(120, 78, 170, 0.22), transparent 50%),
+        linear-gradient(145deg, #1E1624 0%, #100C13 55%, #1F1512 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 20px;
+      text-align: center;
+    }
+    .screen-fake-badge {
+      font-size: 10.5px;
+      letter-spacing: 0.16em;
+      text-transform: uppercase;
+      color: var(--orange-soft);
+      background: rgba(255, 122, 26, 0.14);
+      border: 1px solid rgba(255, 122, 26, 0.35);
+      padding: 5px 12px;
+      border-radius: 999px;
+    }
+    .screen-fake-title {
+      font-size: 34px;
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      text-shadow: 0 8px 30px rgba(0, 0, 0, 0.6);
+    }
+    .app-frame.mobile:not(.landscape) .screen-fake-title { font-size: 24px; }
+    .app-frame.mobile.landscape .screen-fake-title { font-size: 26px; }
+    .screen-fake-sub { font-size: 12.5px; color: rgba(255, 244, 236, 0.62); }
+
+    /* İlerleme çubuğu: her zaman kontrol çubuğunun üstünde temiz konumda */
+    .screen-progress-wrap {
+      position: absolute;
+      left: 24px;
+      right: 24px;
+      bottom: 84px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 11px;
+      color: rgba(255, 244, 236, 0.72);
+      transition: opacity 0.35s ease;
+      z-index: 16;
+    }
+    .app-frame.mobile .screen-progress-wrap {
+      left: 16px;
+      right: 16px;
+      bottom: 70px;
+    }
+    .screen-progress {
+      flex: 1;
+      height: 3.5px;
+      background: rgba(255, 244, 236, 0.2);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .screen-progress-fill {
+      width: 42%;
+      height: 100%;
+      background: linear-gradient(90deg, var(--orange), var(--orange-soft));
+    }
+
+    /* İkili Kamera Grubu (sürüklenebilir veya yerleşim değiştirilebilir) */
+    .cam-group {
+      position: absolute;
+      display: none;
+      gap: 8px;
+      z-index: 17;
+      user-select: none;
+      touch-action: none;
+      cursor: grab;
+      transition: top 0.25s ease, bottom 0.25s ease, left 0.25s ease, right 0.25s ease, transform 0.25s ease;
+    }
+    .cam-group:active { cursor: grabbing; }
+
+    /* Düzen 1: Sağ üstte küçük ikili balon (altyazıları kapatmaz) */
+    .cam-group.layout-corner {
+      top: 66px;
+      right: 18px;
+      flex-direction: row;
+    }
+    .app-frame.mobile:not(.landscape) .cam-group.layout-corner {
+      top: 72px;
+      right: 50%;
+      transform: translateX(50%);
+    }
+
+    /* Düzen 2: Sağ kenarda alt alta (yatay film modu için ideal) */
+    .cam-group.layout-side {
+      top: 50%;
+      right: 16px;
+      transform: translateY(-50%);
+      flex-direction: column;
+    }
+
+    /* Düzen 3: Alt köşede mini yuvarlak balonlar */
+    .cam-group.layout-mini {
+      bottom: 108px;
+      right: 18px;
+      flex-direction: row;
+    }
+    .cam-group.layout-mini .cam-card {
+      width: 62px;
+      height: 62px;
+      border-radius: 50%;
+    }
+    .cam-group.layout-mini .cam-name { display: none; }
+    .cam-group.layout-mini .cam-avatar {
+      width: 34px;
+      height: 34px;
+      font-size: 14px;
+      margin: 0;
+    }
+
+    .cam-card {
+      width: 122px;
+      height: 82px;
+      border-radius: 14px;
+      background: linear-gradient(145deg, #3A2C3F, #221926);
+      border: 1.5px solid rgba(255, 244, 236, 0.16);
+      box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+      transition: width 0.25s ease, height 0.25s ease, border-radius 0.25s ease;
+    }
+    .cam-card.speaking {
+      border-color: var(--orange);
+      box-shadow: 0 0 0 2px rgba(255, 122, 26, 0.25), 0 0 20px rgba(255, 122, 26, 0.35), 0 10px 24px rgba(0, 0, 0, 0.5);
+    }
+    .app-frame.mobile .cam-card {
+      width: 96px;
+      height: 64px;
+      border-radius: 12px;
+    }
+    .cam-avatar {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: rgba(255, 179, 107, 0.2);
+      color: var(--orange-soft);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 14px;
+      margin-bottom: 4px;
+    }
+    .cam-avatar.me {
+      background: rgba(255, 244, 236, 0.14);
+      color: var(--text);
+    }
+    .cam-name {
+      font-size: 10.5px;
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      color: rgba(255, 244, 236, 0.9);
+    }
+    .live-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--online);
+    }
+
+    /* Üst bar (3 sn sonra gizlenir) */
+    .top-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      padding: 14px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: linear-gradient(to bottom, rgba(23, 19, 26, 0.92), transparent);
+      z-index: 20;
+      transition: opacity 0.35s ease, transform 0.35s ease;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      font-size: 16px;
+      letter-spacing: -0.02em;
+    }
+    .brand-mark {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      background: var(--orange);
+      box-shadow: 0 0 12px var(--orange);
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: rgba(36, 30, 39, 0.85);
+      backdrop-filter: blur(12px);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 7px 11px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: 0.2s;
+      white-space: nowrap;
+    }
+    .pill-btn:hover { background: var(--surface-elevated); }
+    .pill-btn.danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #FFFFFF;
+      font-weight: 600;
+    }
+    .pill-btn svg { width: 14px; height: 14px; }
+
+    /* Alt kontrol barı — tek satır, ince ve temiz */
+    .bottom-dock {
+      position: absolute;
+      left: 50%;
+      bottom: 18px;
+      transform: translateX(-50%);
+      display: flex;
+      align-items: center;
+      flex-wrap: nowrap;
+      gap: 6px;
+      padding: 6px 8px;
+      background: rgba(24, 19, 28, 0.86);
+      backdrop-filter: blur(16px);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      z-index: 20;
+      transition: opacity 0.35s ease, transform 0.35s ease;
+      max-width: calc(100% - 20px);
+    }
+    .app-frame.mobile:not(.landscape) .bottom-dock {
+      bottom: 14px;
+      padding: 5px 6px;
+      gap: 4px;
+    }
+
+    .icon-btn {
+      width: 38px;
+      height: 38px;
+      flex-shrink: 0;
+      border-radius: 50%;
+      border: 1px solid transparent;
+      background: rgba(255, 244, 236, 0.06);
+      color: var(--text);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    .app-frame.mobile:not(.landscape) .icon-btn {
+      width: 34px;
+      height: 34px;
+    }
+    .icon-btn:hover { background: rgba(255, 244, 236, 0.14); }
+    .icon-btn.selected {
+      color: var(--orange);
+      background: rgba(255, 122, 26, 0.16);
+      border-color: rgba(255, 122, 26, 0.45);
+    }
+    .icon-btn.muted {
+      background: rgba(229, 72, 77, 0.22);
+      color: #FF8E91;
+    }
+    .icon-btn svg { width: 17px; height: 17px; }
+
+    .quality-select {
+      border: 1px solid var(--border);
+      background: rgba(255, 244, 236, 0.06);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 8px 8px;
+      border-radius: 999px;
+      cursor: pointer;
+      outline: none;
+      flex-shrink: 0;
+    }
+    .app-frame.mobile:not(.landscape) .quality-select {
+      padding: 6px 6px;
+      font-size: 11px;
+    }
+    .quality-select option { background: var(--surface); color: var(--text); }
+
+    .watch-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: none;
+      background: var(--orange);
+      color: var(--on-orange);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 9px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      box-shadow: 0 0 18px rgba(255, 122, 26, 0.32);
+      transition: 0.2s;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .app-frame.mobile:not(.landscape) .watch-btn {
+      padding: 8px 10px;
+      font-size: 11.5px;
+    }
+    .app-frame.mobile:not(.landscape) .watch-btn .watch-text-long { display: none; }
+    .watch-btn:hover { background: var(--orange-soft); }
+    .watch-btn svg { width: 14px; height: 14px; }
+
+    /* 3 saniye sonra gizlenme */
+    .app-frame.connected.controls-hidden .top-bar {
+      opacity: 0;
+      transform: translateY(-14px);
+      pointer-events: none;
+    }
+    .app-frame.connected.controls-hidden .bottom-dock {
+      opacity: 0;
+      transform: translate(-50%, 16px);
+      pointer-events: none;
+    }
+    .app-frame.connected.controls-hidden .screen-progress-wrap {
+      opacity: 0;
+    }
+
+    .hide-hint {
+      position: absolute;
+      left: 50%;
+      top: 56px;
+      transform: translateX(-50%);
+      font-size: 11px;
+      color: rgba(255, 244, 236, 0.58);
+      background: rgba(23, 19, 26, 0.68);
+      padding: 4px 12px;
+      border-radius: 999px;
+      white-space: nowrap;
+      pointer-events: none;
+      z-index: 18;
+      display: none;
+    }
+    .app-frame.connected:not(.controls-hidden) .hide-hint { display: block; }
+    .app-frame.mobile:not(.landscape) .hide-hint { display: none !important; }
+
+    /* Sağdan kayan çekmece */
+    .drawer {
+      position: absolute;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      width: 320px;
+      max-width: 92%;
+      background: rgba(36, 30, 39, 0.96);
+      backdrop-filter: blur(18px);
+      border-left: 1px solid var(--border);
+      transform: translateX(100%);
+      transition: transform 0.28s ease;
+      z-index: 30;
+      display: flex;
+      flex-direction: column;
+    }
+    .drawer.open { transform: translateX(0); }
+    .drawer-header {
+      padding: 15px 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 600;
+      font-size: 15px;
+    }
+    .drawer-close {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      font-size: 20px;
+      cursor: pointer;
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .msg {
+      padding: 9px 12px;
+      border-radius: 14px;
+      font-size: 13px;
+      line-height: 1.45;
+      max-width: 85%;
+    }
+    .msg.peer { background: var(--surface-elevated); align-self: flex-start; }
+    .msg.me {
+      background: rgba(255, 122, 26, 0.18);
+      border: 1px solid rgba(255, 122, 26, 0.35);
+      align-self: flex-end;
+    }
+    .msg-author {
+      font-size: 10.5px;
+      color: var(--orange-soft);
+      margin-bottom: 3px;
+      font-weight: 600;
+    }
+    .chat-input-row {
+      padding: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      gap: 8px;
+    }
+    .chat-input-row input {
+      flex: 1;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      padding: 9px 12px;
+      border-radius: 12px;
+      outline: none;
+    }
+    .chat-send {
+      border: none;
+      background: var(--orange);
+      color: var(--on-orange);
+      font-family: inherit;
+      font-weight: 700;
+      font-size: 12.5px;
+      padding: 0 14px;
+      border-radius: 12px;
+      cursor: pointer;
+    }
+    .history-item {
+      background: var(--surface-elevated);
+      border: 1px solid var(--border);
+      padding: 12px;
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .history-title { font-size: 13px; font-weight: 600; }
+    .history-meta { font-size: 11.5px; color: var(--muted); }
+
+    .setting-label {
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+    .setting-note {
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.45;
+      margin-bottom: 8px;
+    }
+    .layout-option {
+      width: 100%;
+      text-align: left;
+      background: var(--surface-elevated);
+      border: 1.5px solid var(--border);
+      color: var(--text);
+      font-family: inherit;
+      padding: 12px 13px;
+      border-radius: 12px;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      transition: 0.2s;
+    }
+    .layout-option:hover { border-color: rgba(255, 179, 107, 0.45); }
+    .layout-option.active {
+      border-color: var(--orange);
+      background: rgba(255, 122, 26, 0.14);
+    }
+    .layout-option strong { display: block; font-size: 13px; margin-bottom: 2px; }
+    .layout-option span { display: block; font-size: 11.5px; color: var(--muted); }
+    .layout-radio {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 2px solid var(--muted);
+      flex-shrink: 0;
+    }
+    .layout-option.active .layout-radio {
+      border-color: var(--orange);
+      background: var(--orange);
+      box-shadow: inset 0 0 0 3px var(--surface);
+    }
+
+    .app-frame.connected .waiting-view { display: none; }
+    .app-frame.connected .screen-share-view { display: block; }
+    .app-frame.connected .cam-group { display: flex; }
+
+    .toast {
+      position: absolute;
+      left: 50%;
+      bottom: 106px;
+      transform: translateX(-50%) translateY(8px);
+      background: var(--surface-elevated);
+      color: var(--text);
+      border: 1px solid rgba(255, 122, 26, 0.45);
+      padding: 7px 14px;
+      border-radius: 999px;
+      font-size: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: 0.25s;
+      z-index: 40;
+      white-space: nowrap;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+    .app-frame.mobile .pill-label { display: none; }
+  </style>
+</head>
+<body>
+  <div class="preview-toolbar">
+    <div class="preview-group">
+      <button class="preview-btn active" data-view="pc">PC Görünüm</button>
+      <button class="preview-btn" data-view="mobile">Mobil Görünüm</button>
+    </div>
+    <div class="preview-group">
+      <button class="preview-btn" data-state="waiting">Karşı Taraf Bekleniyor</button>
+      <button class="preview-btn active" data-state="connected">İkimiz Bağlıyız + Ekran</button>
+    </div>
+  </div>
+
+  <div class="app-frame connected" id="app">
+    <div class="stage" id="stage">
+      <!-- Bekleme Durumu -->
+      <div class="waiting-view">
+        <div class="waiting-avatars">
+          <div class="avatar-circle speaking">S</div>
+          <div class="avatar-circle empty">?</div>
+        </div>
+        <div class="waiting-title">Katılımcı bekleniyor...</div>
+        <div class="waiting-sub">Oda kodunu paylaştığında film geceniz buradan başlayacak.</div>
+      </div>
+
+      <!-- Paylaşılan Ekran Sahnesi -->
+      <div class="screen-share-view">
+        <div class="screen-fake">
+          <div class="screen-fake-badge">PAYLAŞILAN EKRAN</div>
+          <div class="screen-fake-title">Interstellar</div>
+          <div class="screen-fake-sub">01:12:40 · İkiniz de aynı saniyedesiniz</div>
+        </div>
+        <div class="screen-progress-wrap">
+          <span>01:12:40</span>
+          <div class="screen-progress"><div class="screen-progress-fill"></div></div>
+          <span>02:49:00</span>
+        </div>
+      </div>
+
+      <!-- İkili Kamera Grubu (sürüklenebilir) -->
+      <div class="cam-group layout-corner" id="camGroup" title="Sürükleyip taşıyabilirsiniz">
+        <div class="cam-card speaking">
+          <div class="cam-avatar">K</div>
+          <div class="cam-name"><span class="live-dot"></span> Misafir</div>
+        </div>
+        <div class="cam-card">
+          <div class="cam-avatar me">S</div>
+          <div class="cam-name"><span class="live-dot"></span> Sen</div>
+        </div>
+      </div>
+
+      <!-- Üst Bar -->
+      <div class="top-bar">
+        <div class="brand"><span class="brand-mark"></span> chatline</div>
+        <div class="top-actions">
+          <button class="pill-btn" id="copyCodeBtn" title="Oda kodunu kopyala">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+            <span>2148</span>
+          </button>
+          <button class="pill-btn" id="historyBtn" title="Geçmiş">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+            <span class="pill-label">Geçmiş</span>
+          </button>
+          <button class="pill-btn" id="settingsBtn" title="Ayarlar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span class="pill-label">Ayarlar</span>
+          </button>
+          <button class="pill-btn danger" id="leaveBtn" title="Odadan ayrıl">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+            <span class="pill-label">Odadan ayrıl</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="hide-hint">Kontroller 3 saniye sonra gizlenir</div>
+
+      <!-- Alt Kontrol Barı (tek satır, taşmaz) -->
+      <div class="bottom-dock" id="bottomDock">
+        <button class="icon-btn selected" id="micBtn" title="Mikrofon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
+        </button>
+        <button class="icon-btn selected" id="camBtn" title="Kamera">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+        </button>
+        <button class="icon-btn selected" id="shareBtn" title="Ekran paylaşımı">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
+        </button>
+        <select class="quality-select" id="qualitySelect" title="Yayın kalitesi">
+          <option value="low">Tasarruf</option>
+          <option value="std" selected>Standart</option>
+          <option value="high">Yüksek</option>
+        </select>
+        <button class="watch-btn" id="watchBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          <span class="watch-text-long">Birlikte </span><span>izle</span>
+        </button>
+        <button class="icon-btn" id="chatBtn" title="Sohbet">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        </button>
+        <button class="icon-btn" id="fullscreenBtn" title="Tam ekran / Yatay çevir">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+      </div>
+
+      <!-- Sohbet Çekmecesi -->
+      <aside class="drawer" id="chatDrawer">
+        <div class="drawer-header">
+          <span>Sohbet</span>
+          <button class="drawer-close" data-close="chatDrawer">×</button>
+        </div>
+        <div class="drawer-body" id="chatMessages">
+          <div class="msg peer"><div class="msg-author">Misafir</div>Bu sahne çok güzelmiş 😍</div>
+          <div class="msg me"><div class="msg-author">Sen</div>Müzik başlayınca sesini biraz açtım</div>
+        </div>
+        <form class="chat-input-row" id="chatForm">
+          <input type="text" id="chatInput" placeholder="Mesaj yaz..." />
+          <button class="chat-send" type="submit">Gönder</button>
+        </form>
+      </aside>
+
+      <!-- Geçmiş Çekmecesi -->
+      <aside class="drawer" id="historyDrawer">
+        <div class="drawer-header">
+          <span>Geçmiş</span>
+          <button class="drawer-close" data-close="historyDrawer">×</button>
+        </div>
+        <div class="drawer-body">
+          <div class="history-item">
+            <div class="history-title">Interstellar</div>
+            <div class="history-meta">Bugün · 1 sa 12 dk · Oda 2148</div>
+          </div>
+          <div class="history-item">
+            <div class="history-title">Severance — 1. Sezon 4. Bölüm</div>
+            <div class="history-meta">Dün · 48 dk · Oda 2148</div>
+          </div>
+          <div class="history-item">
+            <div class="history-title">ETS 2 Konvoy</div>
+            <div class="history-meta">Geçen hafta · 2 sa 05 dk · Oda 1903</div>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Ayarlar Çekmecesi (kişiye özel / bu cihazda saklanır) -->
+      <aside class="drawer" id="settingsDrawer">
+        <div class="drawer-header">
+          <span>Ayarlar</span>
+          <button class="drawer-close" data-close="settingsDrawer">×</button>
+        </div>
+        <div class="drawer-body">
+          <div class="setting-label">Kamera Yerleşimi</div>
+          <div class="setting-note">Bu ayar yalnızca kendi cihazınızdaki görünümü değiştirir; karşı taraf kendi düzenini ayrıca seçebilir.</div>
+          <button class="layout-option active" data-cam="layout-corner">
+            <div>
+              <strong>Köşe</strong>
+              <span>Sağ üstte yan yana iki küçük kart</span>
+            </div>
+            <span class="layout-radio"></span>
+          </button>
+          <button class="layout-option" data-cam="layout-side">
+            <div>
+              <strong>Yan Şerit</strong>
+              <span>Sağ kenarda alt alta (yatay film için ideal)</span>
+            </div>
+            <span class="layout-radio"></span>
+          </button>
+          <button class="layout-option" data-cam="layout-mini">
+            <div>
+              <strong>Mini Balon</strong>
+              <span>Köşede iki küçük yuvarlak yüz balonu</span>
+            </div>
+            <span class="layout-radio"></span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="toast" id="toast"></div>
+    </div>
+  </div>
+
+  <script>
+    const app = document.getElementById('app');
+    const stage = document.getElementById('stage');
+    const toast = document.getElementById('toast');
+    const camGroup = document.getElementById('camGroup');
+    const chatDrawer = document.getElementById('chatDrawer');
+    const historyDrawer = document.getElementById('historyDrawer');
+    const settingsDrawer = document.getElementById('settingsDrawer');
+    const allDrawers = [chatDrawer, historyDrawer, settingsDrawer];
+    let hideTimer = null;
+
+    function applyCameraLayout(layout, showMsg = false) {
+      camGroup.className = `cam-group ${layout}`;
+      camGroup.style.left = '';
+      camGroup.style.top = '';
+      camGroup.style.right = '';
+      camGroup.style.bottom = '';
+      camGroup.style.transform = '';
+      document.querySelectorAll('[data-cam]').forEach((b) => {
+        b.classList.toggle('active', b.dataset.cam === layout);
+      });
+      try { localStorage.setItem('chatline_cam_layout', layout); } catch (_) {}
+      if (showMsg) {
+        const names = {
+          'layout-corner': 'Kamera düzeni: Köşe',
+          'layout-side': 'Kamera düzeni: Yan Şerit',
+          'layout-mini': 'Kamera düzeni: Mini Balon',
+        };
+        showToast(names[layout] || 'Düzen kaydedildi');
+      }
+    }
+
+    try {
+      const savedLayout = localStorage.getItem('chatline_cam_layout');
+      if (savedLayout) applyCameraLayout(savedLayout, false);
+    } catch (_) {}
+
+    function showToast(text) {
+      toast.textContent = text;
+      toast.classList.add('show');
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => toast.classList.remove('show'), 2200);
+    }
+
+    function resetHideTimer() {
+      app.classList.remove('controls-hidden');
+      clearTimeout(hideTimer);
+      if (
+        app.classList.contains('connected') &&
+        allDrawers.every((d) => !d.classList.contains('open'))
+      ) {
+        hideTimer = setTimeout(() => app.classList.add('controls-hidden'), 3000);
+      }
+    }
+
+    ['mousemove', 'mousedown', 'touchstart', 'keydown'].forEach((evt) => {
+      stage.addEventListener(evt, resetHideTimer, { passive: true });
+    });
+
+    // Önizleme geçişleri
+    document.querySelectorAll('[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-view]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        app.classList.toggle('mobile', btn.dataset.view === 'mobile');
+        camGroup.style.left = '';
+        camGroup.style.top = '';
+        camGroup.style.right = '';
+        camGroup.style.bottom = '';
+        camGroup.style.transform = '';
+      });
+    });
+
+    document.querySelectorAll('[data-state]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-state]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        app.classList.toggle('connected', btn.dataset.state === 'connected');
+        resetHideTimer();
+      });
+    });
+
+    // Kamera düzeni seçici (Ayarlar paneli — kişiye özel)
+    document.querySelectorAll('[data-cam]').forEach((btn) => {
+      btn.addEventListener('click', () => applyCameraLayout(btn.dataset.cam, true));
+    });
+
+    // Kontroller
+    document.getElementById('micBtn').addEventListener('click', (e) => {
+      const btn = e.currentTarget;
+      const muted = btn.classList.toggle('muted');
+      btn.classList.toggle('selected', !muted);
+      showToast(muted ? 'Mikrofon kapatıldı' : 'Mikrofon açıldı');
+    });
+
+    document.getElementById('camBtn').addEventListener('click', (e) => {
+      const active = e.currentTarget.classList.toggle('selected');
+      camGroup.style.opacity = active ? '1' : '0';
+      camGroup.style.pointerEvents = active ? 'auto' : 'none';
+      showToast(active ? 'Kameralar gösteriliyor' : 'Kameralar gizlendi');
+    });
+
+    document.getElementById('shareBtn').addEventListener('click', (e) => {
+      const active = e.currentTarget.classList.toggle('selected');
+      showToast(active ? 'Ekran paylaşılıyor' : 'Ekran paylaşımı durduruldu');
+    });
+
+    document.getElementById('qualitySelect').addEventListener('change', (e) => {
+      const labels = { low: 'Tasarruf', std: 'Standart', high: 'Yüksek' };
+      showToast(`Yayın kalitesi: ${labels[e.target.value]}`);
+    });
+
+    document.getElementById('watchBtn').addEventListener('click', () => {
+      showToast('Birlikte izle açıldı');
+    });
+
+    // Tam ekran / Yatay çevirme
+    document.getElementById('fullscreenBtn').addEventListener('click', (e) => {
+      const isLandscape = app.classList.toggle('landscape');
+      e.currentTarget.classList.toggle('selected', isLandscape);
+      camGroup.style.left = '';
+      camGroup.style.top = '';
+      camGroup.style.right = '';
+      camGroup.style.bottom = '';
+      camGroup.style.transform = '';
+      if (isLandscape && app.classList.contains('mobile')) {
+        applyCameraLayout('layout-side', false);
+      }
+      showToast(isLandscape ? 'Tam ekran (yatay) modu açık' : 'Normal görünüme dönüldü');
+      resetHideTimer();
+    });
+
+    document.getElementById('copyCodeBtn').addEventListener('click', () => {
+      navigator.clipboard?.writeText('2148').catch(() => {});
+      showToast('Oda kodu kopyalandı: 2148');
+    });
+
+    document.getElementById('leaveBtn').addEventListener('click', () => {
+      showToast('Odadan ayrıldınız');
+    });
+
+    function toggleDrawer(target) {
+      allDrawers.forEach((d) => {
+        if (d !== target) d.classList.remove('open');
+      });
+      target.classList.toggle('open');
+      resetHideTimer();
+    }
+    document.getElementById('chatBtn').addEventListener('click', () => toggleDrawer(chatDrawer));
+    document.getElementById('historyBtn').addEventListener('click', () => toggleDrawer(historyDrawer));
+    document.getElementById('settingsBtn').addEventListener('click', () => toggleDrawer(settingsDrawer));
+    document.querySelectorAll('[data-close]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.getElementById(btn.dataset.close).classList.remove('open');
+        resetHideTimer();
+      });
+    });
+
+    document.getElementById('chatForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.getElementById('chatInput');
+      const text = input.value.trim();
+      if (!text) return;
+      const div = document.createElement('div');
+      div.className = 'msg me';
+      div.innerHTML = `<div class="msg-author">Sen</div>${text.replace(/</g, '&lt;')}`;
+      const body = document.getElementById('chatMessages');
+      body.appendChild(div);
+      body.scrollTop = body.scrollHeight;
+      input.value = '';
+    });
+
+    // İkili kamera grubunu sürükleme
+    let dragging = false, offsetX = 0, offsetY = 0;
+    camGroup.addEventListener('pointerdown', (e) => {
+      dragging = true;
+      camGroup.setPointerCapture(e.pointerId);
+      const rect = camGroup.getBoundingClientRect();
+      offsetX = e.clientX - rect.left;
+      offsetY = e.clientY - rect.top;
+    });
+    camGroup.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const sRect = stage.getBoundingClientRect();
+      const x = Math.max(8, Math.min(sRect.width - camGroup.offsetWidth - 8, e.clientX - sRect.left - offsetX));
+      const y = Math.max(8, Math.min(sRect.height - camGroup.offsetHeight - 8, e.clientY - sRect.top - offsetY));
+      camGroup.style.left = `${x}px`;
+      camGroup.style.top = `${y}px`;
+      camGroup.style.right = 'auto';
+      camGroup.style.bottom = 'auto';
+      camGroup.style.transform = 'none';
+    });
+    camGroup.addEventListener('pointerup', () => { dragging = false; });
+
+    resetHideTimer();
+  </script>
+</body>
+</html>

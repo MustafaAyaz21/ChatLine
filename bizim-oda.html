@@ -1,0 +1,785 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>chatline — Bizim Oda Teması</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@500;600;700;800&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #FFF6EF;
+      --surface: #FFFFFF;
+      --peach: #FFE3CC;
+      --peach-deep: #FFC89E;
+      --text: #35222A;
+      --muted: #866B72;
+      --border: #F2D8C4;
+      --orange: #FF7A1A;
+      --orange-soft: #FFB36B;
+      --on-orange: #2A1508;
+      --danger: #E5484D;
+      --online: #2FB16E;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Nunito', system-ui, sans-serif;
+      background: linear-gradient(135deg, #FCEADF, #FFF6EF);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px;
+      gap: 12px;
+    }
+
+    .preview-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 8px 14px;
+      border-radius: 999px;
+      box-shadow: 0 8px 24px rgba(145, 76, 30, 0.08);
+    }
+    .preview-group {
+      display: flex;
+      gap: 4px;
+      background: var(--bg);
+      padding: 3px;
+      border-radius: 999px;
+    }
+    .preview-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 700;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    .preview-btn.active {
+      background: var(--orange);
+      color: var(--on-orange);
+    }
+
+    .app-frame {
+      width: 100%;
+      max-width: 1140px;
+      height: 700px;
+      background: var(--bg);
+      border-radius: 28px;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      box-shadow: 0 28px 60px rgba(140, 68, 20, 0.14);
+      transition: max-width 0.3s ease, height 0.3s ease;
+    }
+    .app-frame.mobile {
+      max-width: 390px;
+      height: 780px;
+      border-radius: 36px;
+      border-width: 6px;
+      border-color: #F0D2BA;
+    }
+
+    /* Üst bar */
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 20px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 20px;
+      font-weight: 800;
+      color: var(--text);
+    }
+    .brand-heart {
+      width: 34px;
+      height: 34px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, var(--orange), var(--orange-soft));
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--on-orange);
+      font-size: 17px;
+    }
+    .top-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .soft-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      padding: 8px 13px;
+      border-radius: 14px;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    .soft-btn:hover { background: var(--peach); }
+    .soft-btn.danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #FFFFFF;
+    }
+    .soft-btn svg { width: 15px; height: 15px; }
+
+    /* Orta içerik */
+    .content {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .main-area {
+      flex: 1;
+      padding: 22px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 22px;
+      position: relative;
+      overflow-y: auto;
+    }
+
+    /* Bekleme / Ana ekran */
+    .couple-view {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 24px;
+      width: 100%;
+      max-width: 680px;
+    }
+    .avatars-row {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 26px;
+      flex-wrap: wrap;
+    }
+    .person-card {
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: 26px;
+      padding: 22px 30px;
+      min-width: 190px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      box-shadow: 0 12px 28px rgba(180, 95, 30, 0.08);
+    }
+    .person-card.me {
+      border-color: var(--orange-soft);
+      background: linear-gradient(180deg, #FFFFFF 0%, #FFF1E5 100%);
+    }
+    .avatar {
+      width: 78px;
+      height: 78px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--orange), var(--orange-soft));
+      color: var(--on-orange);
+      font-size: 30px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 8px 20px rgba(255, 122, 26, 0.25);
+    }
+    .avatar.waiting {
+      background: var(--peach);
+      color: var(--muted);
+      border: 2px dashed var(--orange-soft);
+      box-shadow: none;
+    }
+    .person-name { font-size: 17px; font-weight: 800; }
+    .person-status {
+      font-size: 12.5px;
+      font-weight: 700;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--online);
+    }
+    .connector-heart {
+      font-size: 26px;
+      color: var(--orange);
+    }
+    .app-frame.mobile .connector-heart { display: none; }
+    .app-frame.mobile .person-card { min-width: 145px; padding: 16px; }
+
+    .mood-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      width: 100%;
+    }
+    .app-frame.mobile .mood-grid { grid-template-columns: 1fr; }
+    .mood-card {
+      background: var(--surface);
+      border: 2px solid var(--border);
+      border-radius: 22px;
+      padding: 18px 14px;
+      cursor: pointer;
+      font-family: inherit;
+      color: var(--text);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 6px;
+      transition: 0.2s;
+      box-shadow: 0 10px 22px rgba(180, 95, 30, 0.06);
+    }
+    .mood-card:hover {
+      border-color: var(--orange);
+      background: #FFF2E7;
+      transform: translateY(-2px);
+    }
+    .mood-emoji { font-size: 28px; }
+    .mood-title { font-size: 15px; font-weight: 800; }
+    .mood-sub { font-size: 12px; color: var(--muted); font-weight: 600; }
+
+    /* Bağlı + Ekran paylaşımı */
+    .watch-view {
+      display: none;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      gap: 14px;
+    }
+    .screen-card {
+      flex: 1;
+      border-radius: 24px;
+      background: linear-gradient(145deg, #3C261F, #693920 55%, #2B1A16);
+      border: 2px solid var(--orange-soft);
+      position: relative;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      color: #FFF6EF;
+      padding: 20px;
+      text-align: center;
+      box-shadow: 0 16px 36px rgba(160, 75, 20, 0.2);
+    }
+    .screen-tag {
+      background: var(--orange);
+      color: var(--on-orange);
+      font-size: 12px;
+      font-weight: 800;
+      padding: 5px 12px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+    }
+    .screen-title { font-size: 26px; font-weight: 800; }
+    .screen-sub { font-size: 13px; opacity: 0.82; margin-top: 4px; }
+
+    .mini-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .mini-avatars {
+      display: flex;
+      gap: 10px;
+    }
+    .mini-chip {
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 999px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .mini-circle {
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--orange), var(--orange-soft));
+      color: var(--on-orange);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      font-weight: 800;
+    }
+    .emoji-bar {
+      display: flex;
+      gap: 6px;
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      padding: 5px 8px;
+      border-radius: 999px;
+    }
+    .emoji-btn {
+      border: none;
+      background: transparent;
+      font-size: 20px;
+      padding: 3px 6px;
+      border-radius: 50%;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    .emoji-btn:hover { background: var(--peach); transform: scale(1.2); }
+
+    /* Uçan emoji tepkisi */
+    .floating-emoji {
+      position: absolute;
+      bottom: 24px;
+      font-size: 32px;
+      pointer-events: none;
+      animation: floatUp 2.2s ease-out forwards;
+      z-index: 25;
+    }
+    @keyframes floatUp {
+      0% { transform: translateY(0) scale(0.7); opacity: 1; }
+      70% { opacity: 1; }
+      100% { transform: translateY(-290px) scale(1.25); opacity: 0; }
+    }
+
+    /* Sağ sohbet / geçmiş paneli */
+    .side-panel {
+      width: 300px;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: none;
+      flex-direction: column;
+    }
+    .side-panel.open { display: flex; }
+    .app-frame.mobile .side-panel {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      z-index: 30;
+    }
+    .panel-head {
+      padding: 14px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 800;
+      font-size: 15px;
+    }
+    .panel-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .bubble {
+      padding: 9px 13px;
+      border-radius: 16px;
+      font-size: 13px;
+      font-weight: 600;
+      max-width: 85%;
+    }
+    .bubble.peer { background: var(--bg); border: 1px solid var(--border); align-self: flex-start; }
+    .bubble.me { background: var(--peach); color: var(--on-orange); align-self: flex-end; }
+    .chat-form {
+      padding: 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      gap: 6px;
+    }
+    .chat-form input {
+      flex: 1;
+      border: 1.5px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 9px 12px;
+      border-radius: 14px;
+      outline: none;
+    }
+    .chat-form button {
+      border: none;
+      background: var(--orange);
+      color: var(--on-orange);
+      font-family: inherit;
+      font-weight: 800;
+      padding: 0 14px;
+      border-radius: 14px;
+      cursor: pointer;
+    }
+    .history-card {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 11px 12px;
+    }
+    .history-card strong { display: block; font-size: 13px; }
+    .history-card span { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+
+    /* Alt kontrol şeridi */
+    .bottom-bar {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 12px 16px;
+      background: var(--surface);
+      border-top: 1px solid var(--border);
+    }
+    .ctrl-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1.5px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      padding: 9px 13px;
+      border-radius: 14px;
+      cursor: pointer;
+      transition: 0.2s;
+    }
+    .ctrl-btn:hover { background: var(--peach); }
+    .ctrl-btn.primary {
+      background: var(--orange);
+      border-color: var(--orange);
+      color: var(--on-orange);
+    }
+    .ctrl-btn.off {
+      background: #FDE7E8;
+      border-color: #F4B9BC;
+      color: #A6262B;
+    }
+    .ctrl-btn svg { width: 16px; height: 16px; }
+    .quality-select {
+      border: 1.5px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 700;
+      padding: 9px 10px;
+      border-radius: 14px;
+      cursor: pointer;
+    }
+
+    .app-frame.connected .couple-view { display: none; }
+    .app-frame.connected .watch-view { display: flex; }
+    .app-frame.mobile .hide-mobile { display: none; }
+
+    .toast {
+      position: absolute;
+      left: 50%;
+      bottom: 78px;
+      transform: translateX(-50%);
+      background: var(--text);
+      color: #FFFFFF;
+      padding: 8px 15px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      font-weight: 700;
+      opacity: 0;
+      pointer-events: none;
+      transition: 0.2s;
+      z-index: 40;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="preview-toolbar">
+    <div class="preview-group">
+      <button class="preview-btn active" data-view="pc">PC Görünüm</button>
+      <button class="preview-btn" data-view="mobile">Mobil Görünüm</button>
+    </div>
+    <div class="preview-group">
+      <button class="preview-btn" data-state="waiting">Karşı Taraf Bekleniyor</button>
+      <button class="preview-btn active" data-state="connected">İkimiz Bağlıyız + Ekran</button>
+    </div>
+  </div>
+
+  <div class="app-frame connected" id="app">
+    <header class="top-bar">
+      <div class="brand">
+        <span class="brand-heart">🌷</span>
+        chatline
+      </div>
+      <div class="top-actions">
+        <button class="soft-btn" id="copyCodeBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          <span>2148</span>
+        </button>
+        <button class="soft-btn" id="historyBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+          <span class="hide-mobile">Geçmiş</span>
+        </button>
+        <button class="soft-btn danger" id="leaveBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          <span class="hide-mobile">Odadan ayrıl</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="content">
+      <main class="main-area" id="mainArea">
+        <!-- Bekleme / Çift Ana Ekranı -->
+        <section class="couple-view">
+          <div class="avatars-row">
+            <div class="person-card me">
+              <div class="avatar">S</div>
+              <div class="person-name">Sen</div>
+              <div class="person-status"><span class="dot"></span> Odada hazır</div>
+            </div>
+            <div class="connector-heart">🧡</div>
+            <div class="person-card">
+              <div class="avatar waiting">?</div>
+              <div class="person-name">Misafir</div>
+              <div class="person-status">Bekleniyor...</div>
+            </div>
+          </div>
+
+          <div class="mood-grid">
+            <button class="mood-card" data-mood="Film izle">
+              <span class="mood-emoji">🍿</span>
+              <span class="mood-title">Film izle</span>
+              <span class="mood-sub">Işıkları kapatıp başlayalım</span>
+            </button>
+            <button class="mood-card" data-mood="Dizi izle">
+              <span class="mood-emoji">📺</span>
+              <span class="mood-title">Dizi izle</span>
+              <span class="mood-sub">Kaldığımız bölümden devam</span>
+            </button>
+            <button class="mood-card" data-mood="Oyun oyna">
+              <span class="mood-emoji">🎮</span>
+              <span class="mood-title">Oyun oyna</span>
+              <span class="mood-sub">Ekranını aç, beraber takılalım</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- İkimiz Bağlıyız + Ekran Paylaşımı -->
+        <section class="watch-view">
+          <div class="screen-card" id="screenCard">
+            <span class="screen-tag">Birlikte izleniyor</span>
+            <div class="screen-title">La La Land</div>
+            <div class="screen-sub">Ekran paylaşılıyor · 00:46:18</div>
+          </div>
+          <div class="mini-row">
+            <div class="mini-avatars">
+              <div class="mini-chip"><span class="mini-circle">S</span> Sen</div>
+              <div class="mini-chip"><span class="mini-circle">K</span> Misafir</div>
+            </div>
+            <div class="emoji-bar" title="Tepki gönder">
+              <button class="emoji-btn">🧡</button>
+              <button class="emoji-btn">😂</button>
+              <button class="emoji-btn">😍</button>
+              <button class="emoji-btn">🍿</button>
+              <button class="emoji-btn">🥹</button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Sohbet Paneli -->
+      <aside class="side-panel" id="chatPanel">
+        <div class="panel-head">
+          <span>Sohbet</span>
+          <button class="soft-btn" style="padding:4px 9px;" data-close="chatPanel">×</button>
+        </div>
+        <div class="panel-body" id="chatMessages">
+          <div class="bubble peer">Kahveni aldın mı? ☕</div>
+          <div class="bubble me">Aldım bile, başlatıyorum!</div>
+        </div>
+        <form class="chat-form" id="chatForm">
+          <input id="chatInput" type="text" placeholder="Bir şey yaz..." />
+          <button type="submit">Gönder</button>
+        </form>
+      </aside>
+
+      <!-- Geçmiş Paneli -->
+      <aside class="side-panel" id="historyPanel">
+        <div class="panel-head">
+          <span>Anılar &amp; Geçmiş</span>
+          <button class="soft-btn" style="padding:4px 9px;" data-close="historyPanel">×</button>
+        </div>
+        <div class="panel-body">
+          <div class="history-card"><strong>La La Land</strong><span>Bugün · 46 dk</span></div>
+          <div class="history-card"><strong>Modern Family — S03E09</strong><span>Dün · 22 dk</span></div>
+          <div class="history-card"><strong>Stardew Valley</strong><span>Pazar · 1 sa 40 dk</span></div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="bottom-bar">
+      <button class="ctrl-btn" id="micBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+        <span class="hide-mobile">Mikrofon</span>
+      </button>
+      <button class="ctrl-btn" id="camBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+        <span class="hide-mobile">Kamera</span>
+      </button>
+      <button class="ctrl-btn primary" id="shareBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
+        <span class="hide-mobile">Ekran</span>
+      </button>
+      <select class="quality-select" id="qualitySelect" title="Yayın kalitesi">
+        <option>Tasarruf</option>
+        <option selected>Standart</option>
+        <option>Yüksek</option>
+      </select>
+      <button class="ctrl-btn primary" id="watchBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+        <span>Birlikte izle</span>
+      </button>
+      <button class="ctrl-btn" id="chatBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span class="hide-mobile">Sohbet</span>
+      </button>
+    </footer>
+
+    <div class="toast" id="toast"></div>
+  </div>
+
+  <script>
+    const app = document.getElementById('app');
+    const toast = document.getElementById('toast');
+    const chatPanel = document.getElementById('chatPanel');
+    const historyPanel = document.getElementById('historyPanel');
+
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.classList.add('show');
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => toast.classList.remove('show'), 2100);
+    }
+
+    document.querySelectorAll('[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-view]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        app.classList.toggle('mobile', btn.dataset.view === 'mobile');
+      });
+    });
+
+    document.querySelectorAll('[data-state]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-state]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        app.classList.toggle('connected', btn.dataset.state === 'connected');
+      });
+    });
+
+    document.querySelectorAll('[data-mood]').forEach((btn) => {
+      btn.addEventListener('click', () => showToast(`${btn.dataset.mood} modu seçildi`));
+    });
+
+    // Uçan emoji tepkileri
+    document.querySelectorAll('.emoji-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const card = document.getElementById('screenCard');
+        const el = document.createElement('span');
+        el.className = 'floating-emoji';
+        el.textContent = btn.textContent;
+        el.style.left = `${15 + Math.random() * 70}%`;
+        card.appendChild(el);
+        setTimeout(() => el.remove(), 2200);
+      });
+    });
+
+    document.getElementById('micBtn').addEventListener('click', (e) => {
+      const off = e.currentTarget.classList.toggle('off');
+      showToast(off ? 'Mikrofon kapalı' : 'Mikrofon açık');
+    });
+    document.getElementById('camBtn').addEventListener('click', (e) => {
+      const on = e.currentTarget.classList.toggle('primary');
+      showToast(on ? 'Kamera açık' : 'Kamera kapalı');
+    });
+    document.getElementById('shareBtn').addEventListener('click', (e) => {
+      const on = e.currentTarget.classList.toggle('primary');
+      showToast(on ? 'Ekran paylaşılıyor' : 'Paylaşım durdu');
+    });
+    document.getElementById('qualitySelect').addEventListener('change', (e) => {
+      showToast(`Kalite: ${e.target.value}`);
+    });
+    document.getElementById('watchBtn').addEventListener('click', () => showToast('Birlikte izle açıldı'));
+    document.getElementById('copyCodeBtn').addEventListener('click', () => {
+      navigator.clipboard?.writeText('2148').catch(() => {});
+      showToast('Oda kodu kopyalandı: 2148');
+    });
+    document.getElementById('leaveBtn').addEventListener('click', () => showToast('Odadan ayrıldınız'));
+
+    function togglePanel(panel) {
+      const other = panel === chatPanel ? historyPanel : chatPanel;
+      other.classList.remove('open');
+      panel.classList.toggle('open');
+    }
+    document.getElementById('chatBtn').addEventListener('click', () => togglePanel(chatPanel));
+    document.getElementById('historyBtn').addEventListener('click', () => togglePanel(historyPanel));
+    document.querySelectorAll('[data-close]').forEach((b) => {
+      b.addEventListener('click', () => document.getElementById(b.dataset.close).classList.remove('open'));
+    });
+
+    document.getElementById('chatForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.getElementById('chatInput');
+      const text = input.value.trim();
+      if (!text) return;
+      const b = document.createElement('div');
+      b.className = 'bubble me';
+      b.textContent = text;
+      const list = document.getElementById('chatMessages');
+      list.appendChild(b);
+      list.scrollTop = list.scrollHeight;
+      input.value = '';
+    });
+  </script>
+</body>
+</html>

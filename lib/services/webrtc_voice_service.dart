@@ -1,0 +1,1267 @@
+import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:flutter_webrtc/flutter_webrtc.dart';
+
+import 'firebase_rtdb_service.dart';
+import 'ice_server_service.dart';
+
+/// WebRTC `getStats()` üzerinden hesaplanan anlık ağ istatistikleri.
+class ConnectionStats {
+  const ConnectionStats({
+    required this.uploadKBps,
+    required this.downloadKBps,
+    required this.pingMs,
+  });
+
+  /// Saniyede gönderilen toplam veri (KB/sn).
+  final double uploadKBps;
+
+  /// Saniyede alınan toplam veri (KB/sn).
+  final double downloadKBps;
+
+  /// Gidiş-dönüş gecikmesi (ms).
+  final int? pingMs;
+
+  static const empty = ConnectionStats(
+    uploadKBps: 0,
+    downloadKBps: 0,
+    pingMs: null,
+  );
+}
+
+/// P2P ses/video bağlantı durumları.
+enum VoiceConnectionState {
+  idle,
+  connecting,
+  connected,
+  reconnecting,
+  failed,
+}
+
+class _PeerSession {
+  _PeerSession({
+    required this.remotePeerId,
+    required this.isCaller,
+    required this.pairKey,
+  });
+
+  final String remotePeerId;
+  final bool isCaller;
+  final String pairKey;
+
+  RTCPeerConnection? pc;
+  RTCRtpSender? audioSender;
+  RTCRtpSender? cameraSender;
+  final List<RTCRtpSender> screenSenders = [];
+
+  StreamSubscription<FirebaseSseEvent>? signalSub;
+  StreamSubscription<FirebaseSseEvent>? remoteCandidatesSub;
+
+  bool remoteDescriptionSet = false;
+  int lastHandledOfferCreatedAt = 0;
+  int lastHandledAnswerCreatedAt = 0;
+
+  final List<RTCIceCandidate> pendingRemoteCandidates = [];
+  final Set<String> processedCandidateKeys = {};
+
+  VoiceConnectionState state = VoiceConnectionState.connecting;
+  MediaStream? remoteCameraStream;
+  MediaStream? remoteScreenStream;
+  String? remoteCameraStreamId;
+  String? remoteScreenStreamId;
+}
+
+/// `flutter_webrtc` ve Firebase RTDB (REST + SSE) kullanarak
+/// en fazla 5 kişilik **full mesh** P2P ses, kamera ve ekran paylaşımı servisi.
+///
+/// Her iki katılımcı çifti kendi sinyalleşme yolunu kullanır:
+/// `rooms/{odaKodu}/signaling/pairs/{kucukPeerId}__{buyukPeerId}`
+class WebRtcVoiceService {
+  WebRtcVoiceService({
+    required this.roomCode,
+    required this.localPeerId,
+    required this._rtdb,
+    IceServerService? iceServerService,
+    this.maxAudioBitrateBps = 20000,
+    this.maxSenderBitrateBps = 24000,
+    this.onStateChanged,
+    this.onError,
+    this.onLocalScreenStreamChanged,
+    this.onRemoteScreenStreamsChanged,
+    this.onLocalCameraStreamChanged,
+    this.onRemoteCameraStreamsChanged,
+    this.onStatsUpdated,
+  }) : _iceServerService = iceServerService ?? IceServerService();
+
+  final String roomCode;
+  final String localPeerId;
+  final FirebaseRtdbService _rtdb;
+  final IceServerService _iceServerService;
+
+  /// Opus hedef maksimum ortalama bitrate değeri (bps). Varsayılan: 20 kbps.
+  final int maxAudioBitrateBps;
+
+  /// `RTCRtpSender.setParameters()` için maksimum ses bitrate sınırı (bps). Varsayılan: 24 kbps.
+  final int maxSenderBitrateBps;
+
+  final void Function(VoiceConnectionState state)? onStateChanged;
+  final void Function(String message)? onError;
+  final void Function(MediaStream? stream)? onLocalScreenStreamChanged;
+  final void Function(Map<String, MediaStream> streams)?
+      onRemoteScreenStreamsChanged;
+  final void Function(MediaStream? stream)? onLocalCameraStreamChanged;
+  final void Function(Map<String, MediaStream> streams)?
+      onRemoteCameraStreamsChanged;
+  final void Function(ConnectionStats stats)? onStatsUpdated;
+
+  final Map<String, _PeerSession> _sessions = {};
+  final Set<String> _connectingPeers = {};
+
+  MediaStream? _localAudioStream;
+  MediaStreamTrack? _localAudioTrack;
+  MediaStream? _localCameraStream;
+  MediaStream? _localScreenStream;
+
+  bool _micEnabled = true;
+  bool _camEnabled = false;
+  bool _isScreenSharing = false;
+  bool _lowDataMode = false;
+  bool _disposed = false;
+
+  Timer? _statsTimer;
+  int _lastBytesSent = 0;
+  int _lastBytesReceived = 0;
+  DateTime? _lastStatsTimestamp;
+
+  VoiceConnectionState _aggregateState = VoiceConnectionState.idle;
+  VoiceConnectionState get state => _aggregateState;
+  bool get micEnabled => _micEnabled;
+  bool get camEnabled => _camEnabled;
+  bool get isScreenSharing => _isScreenSharing;
+  bool get lowDataMode => _lowDataMode;
+  int get peerCount => _sessions.length;
+
+  String _pairKey(String a, String b) =>
+      a.compareTo(b) < 0 ? '${a}__$b' : '${b}__$a';
+
+  String _pairRoot(String pairKey) => 'rooms/$roomCode/signaling/pairs/$pairKey';
+  String _offerPath(String pairKey) => '${_pairRoot(pairKey)}/offer';
+  String _answerPath(String pairKey) => '${_pairRoot(pairKey)}/answer';
+  String _candidatesPath(String pairKey, String peerId) =>
+      '${_pairRoot(pairKey)}/candidates/$peerId';
+
+  void _emitAggregateState() {
+    if (_disposed) return;
+
+    final VoiceConnectionState next;
+    if (_sessions.isEmpty) {
+      next = VoiceConnectionState.idle;
+    } else if (_sessions.values
+        .any((s) => s.state == VoiceConnectionState.connected)) {
+      next = VoiceConnectionState.connected;
+    } else if (_sessions.values
+        .any((s) => s.state == VoiceConnectionState.connecting)) {
+      next = VoiceConnectionState.connecting;
+    } else if (_sessions.values
+        .any((s) => s.state == VoiceConnectionState.reconnecting)) {
+      next = VoiceConnectionState.reconnecting;
+    } else if (_sessions.values
+        .any((s) => s.state == VoiceConnectionState.failed)) {
+      next = VoiceConnectionState.failed;
+    } else {
+      next = VoiceConnectionState.idle;
+    }
+
+    if (_aggregateState != next) {
+      _aggregateState = next;
+      onStateChanged?.call(next);
+    }
+
+    if (next == VoiceConnectionState.connected) {
+      _startStatsPolling();
+    } else if (_sessions.isEmpty) {
+      _stopStatsPolling();
+    }
+  }
+
+  void _emitRemoteCameraStreams() {
+    final map = <String, MediaStream>{};
+    for (final entry in _sessions.entries) {
+      final stream = entry.value.remoteCameraStream;
+      if (stream != null) {
+        map[entry.key] = stream;
+      }
+    }
+    onRemoteCameraStreamsChanged?.call(map);
+  }
+
+  void _emitRemoteScreenStreams() {
+    final map = <String, MediaStream>{};
+    for (final entry in _sessions.entries) {
+      final stream = entry.value.remoteScreenStream;
+      if (stream != null) {
+        map[entry.key] = stream;
+      }
+    }
+    onRemoteScreenStreamsChanged?.call(map);
+  }
+
+  /// Odadaki güncel karşı katılımcı listesiyle mesh bağlantılarını eşitler.
+  /// Yeni katılanlara bağlanır, ayrılanların bağlantısını temizler.
+  Future<void> syncPeers(List<String> remotePeerIds) async {
+    if (_disposed) return;
+
+    final targetSet = remotePeerIds.where((id) => id != localPeerId).toSet();
+
+    // Ayrılan katılımcıları kapat.
+    final removedIds =
+        _sessions.keys.where((id) => !targetSet.contains(id)).toList();
+    for (final removedId in removedIds) {
+      await _closeSession(removedId, clearRemoteData: true);
+    }
+
+    // Yeni katılımcılara bağlan.
+    for (final remotePeerId in targetSet) {
+      if (!_sessions.containsKey(remotePeerId) &&
+          !_connectingPeers.contains(remotePeerId)) {
+        unawaited(_connectToPeer(remotePeerId));
+      }
+    }
+  }
+
+  /// Belirli bir katılımcının Firebase'deki kamera/ekran stream ID bilgilerini günceller.
+  void updateRemoteStreamIdsForPeer(
+    String remotePeerId, {
+    String? cameraStreamId,
+    String? screenStreamId,
+  }) {
+    final session = _sessions[remotePeerId];
+    if (session == null) return;
+
+    final prevCamId = session.remoteCameraStreamId;
+    final prevScreenId = session.remoteScreenStreamId;
+    session.remoteCameraStreamId = cameraStreamId;
+    session.remoteScreenStreamId = screenStreamId;
+
+    if (cameraStreamId == null &&
+        prevCamId != null &&
+        session.remoteCameraStream != null) {
+      session.remoteCameraStream = null;
+      _emitRemoteCameraStreams();
+    }
+    if (screenStreamId == null &&
+        prevScreenId != null &&
+        session.remoteScreenStream != null) {
+      session.remoteScreenStream = null;
+      _emitRemoteScreenStreams();
+    }
+  }
+
+  Future<void> _connectToPeer(String remotePeerId) async {
+    if (_disposed || _connectingPeers.contains(remotePeerId)) return;
+    _connectingPeers.add(remotePeerId);
+
+    final session = _PeerSession(
+      remotePeerId: remotePeerId,
+      isCaller: localPeerId.compareTo(remotePeerId) < 0,
+      pairKey: _pairKey(localPeerId, remotePeerId),
+    );
+    _sessions[remotePeerId] = session;
+    _emitAggregateState();
+
+    try {
+      await _initLocalAudio();
+      await _createPeerConnectionForSession(session);
+      _listenToSessionSignaling(session);
+
+      if (session.isCaller) {
+        await _createAndSendOffer(session);
+      }
+    } catch (e) {
+      session.state = VoiceConnectionState.failed;
+      _emitAggregateState();
+      onError?.call('Ses bağlantısı başlatılamadı: $e');
+    } finally {
+      _connectingPeers.remove(remotePeerId);
+    }
+  }
+
+  /// Yerel mikrofonu tüm aktif eşler için açar veya kapatır.
+  Future<void> setMicEnabled(bool enabled) async {
+    _micEnabled = enabled;
+    final track = _localAudioTrack;
+    if (track != null) {
+      track.enabled = enabled;
+    }
+    try {
+      await _rtdb.patch(
+        'rooms/$roomCode/participants/$localPeerId',
+        {'micEnabled': enabled},
+      );
+    } catch (_) {}
+  }
+
+  /// Tasarruf Modunu (Düşük Veri) tüm aktif eşlerde açar veya kapatır.
+  Future<void> setLowDataMode(bool enabled) async {
+    _lowDataMode = enabled;
+    for (final session in _sessions.values) {
+      await _applySessionSenderParameters(session);
+    }
+  }
+
+  Future<void> _applySessionSenderParameters(_PeerSession session) async {
+    await _applyAudioSenderBitrateLimit(session);
+    final camSender = session.cameraSender;
+    if (camSender != null) {
+      await _applyVideoSenderLimit(camSender, isScreen: false);
+    }
+    for (final sender in session.screenSenders) {
+      if (sender.track?.kind == 'video') {
+        await _applyVideoSenderLimit(sender, isScreen: true);
+      }
+    }
+  }
+
+  Future<void> _applyAudioSenderBitrateLimit(_PeerSession session) async {
+    final sender = session.audioSender;
+    if (sender == null || _disposed) return;
+
+    try {
+      final params = sender.parameters;
+      final encodings = params.encodings;
+      if (encodings == null || encodings.isEmpty) return;
+
+      final targetBitrate = _lowDataMode ? maxAudioBitrateBps : maxSenderBitrateBps;
+      for (final encoding in encodings) {
+        encoding.maxBitrate = targetBitrate;
+      }
+      await sender.setParameters(params);
+    } catch (_) {}
+  }
+
+  Future<void> _applyVideoSenderLimit(
+    RTCRtpSender sender, {
+    required bool isScreen,
+  }) async {
+    if (_disposed) return;
+
+    try {
+      final params = sender.parameters;
+      final encodings = params.encodings;
+      if (encodings == null || encodings.isEmpty) return;
+
+      for (final encoding in encodings) {
+        if (_lowDataMode) {
+          encoding.maxBitrate = 350000;
+          encoding.maxFramerate = 15;
+          encoding.scaleResolutionDownBy = isScreen ? 2.0 : 1.0;
+        } else {
+          encoding.maxBitrate = isScreen ? 2000000 : 1200000;
+          encoding.maxFramerate = 30;
+          encoding.scaleResolutionDownBy = 1.0;
+        }
+      }
+      await sender.setParameters(params);
+    } catch (_) {}
+  }
+
+  /// Yerel kamerayı açar ve tüm aktif eşlere gönderir.
+  Future<bool> startCamera() async {
+    if (_disposed || _camEnabled) return _camEnabled;
+
+    try {
+      final stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+        'audio': false,
+        'video': <String, dynamic>{
+          'facingMode': 'user',
+          'width': <String, dynamic>{'ideal': 640},
+          'height': <String, dynamic>{'ideal': 480},
+          'frameRate': <String, dynamic>{'ideal': 24, 'max': 30},
+        },
+      });
+
+      if (_disposed) {
+        await _disposeStream(stream);
+        return false;
+      }
+
+      final videoTracks = stream.getVideoTracks();
+      if (videoTracks.isEmpty) {
+        await _disposeStream(stream);
+        throw StateError('Kamera görüntü izi alınamadı.');
+      }
+
+      _localCameraStream = stream;
+      _camEnabled = true;
+
+      for (final session in _sessions.values) {
+        final pc = session.pc;
+        if (pc != null) {
+          final sender = await pc.addTrack(videoTracks.first, stream);
+          session.cameraSender = sender;
+          await _applyVideoSenderLimit(sender, isScreen: false);
+          await _renegotiateOffer(session);
+        }
+      }
+
+      onLocalCameraStreamChanged?.call(stream);
+
+      try {
+        await _rtdb.patch(
+          'rooms/$roomCode/participants/$localPeerId',
+          {'camEnabled': true, 'camStreamId': stream.id},
+        );
+      } catch (_) {}
+
+      return true;
+    } catch (e) {
+      onError?.call('Kamera açılamadı: $e');
+      return false;
+    }
+  }
+
+  /// Yerel kamerayı kapatır ve tüm aktif eşlerden kaldırır.
+  Future<void> stopCamera() async {
+    if (!_camEnabled && _localCameraStream == null) return;
+
+    _camEnabled = false;
+    final stream = _localCameraStream;
+    _localCameraStream = null;
+
+    for (final session in _sessions.values) {
+      final pc = session.pc;
+      final sender = session.cameraSender;
+      session.cameraSender = null;
+      if (pc != null && sender != null) {
+        try {
+          await pc.removeTrack(sender);
+        } catch (_) {}
+        await _renegotiateOffer(session);
+      }
+    }
+
+    if (stream != null) {
+      await _disposeStream(stream);
+    }
+
+    onLocalCameraStreamChanged?.call(null);
+
+    try {
+      await _rtdb.patch(
+        'rooms/$roomCode/participants/$localPeerId',
+        {'camEnabled': false, 'camStreamId': null},
+      );
+    } catch (_) {}
+  }
+
+  /// Windows masaüstünde paylaşılabilir ekran ve pencere listesini döndürür.
+  Future<List<DesktopCapturerSource>> getDesktopCaptureSources() async {
+    if (!Platform.isWindows) return const [];
+    return desktopCapturer.getSources(
+      types: [SourceType.Screen, SourceType.Window],
+      thumbnailSize: ThumbnailSize(320, 180),
+    );
+  }
+
+  /// Ekran paylaşımını başlatır ve tüm aktif eşlere gönderir.
+  Future<bool> startScreenShare({
+    DesktopCapturerSource? source,
+    bool includeSystemAudio = true,
+  }) async {
+    if (_disposed || _isScreenSharing) return _isScreenSharing;
+
+    try {
+      final Map<String, dynamic> constraints;
+      if (Platform.isWindows) {
+        final selectedId = source?.id;
+        constraints = <String, dynamic>{
+          'video': selectedId != null
+              ? <String, dynamic>{
+                  'deviceId': <String, dynamic>{'exact': selectedId},
+                  'mandatory': <String, dynamic>{'frameRate': 30},
+                }
+              : true,
+          'audio': includeSystemAudio,
+        };
+      } else {
+        constraints = <String, dynamic>{'video': true, 'audio': false};
+      }
+
+      MediaStream stream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia(constraints);
+      } catch (_) {
+        if (Platform.isWindows && includeSystemAudio) {
+          final videoOnlyConstraints = Map<String, dynamic>.from(constraints)
+            ..['audio'] = false;
+          stream = await navigator.mediaDevices
+              .getDisplayMedia(videoOnlyConstraints);
+        } else {
+          rethrow;
+        }
+      }
+
+      if (_disposed) {
+        await _disposeStream(stream);
+        return false;
+      }
+
+      _localScreenStream = stream;
+      _isScreenSharing = true;
+
+      for (final track in stream.getVideoTracks()) {
+        track.onEnded = () => unawaited(stopScreenShare());
+      }
+
+      for (final session in _sessions.values) {
+        await _attachScreenStreamToSession(session, stream);
+      }
+
+      onLocalScreenStreamChanged?.call(stream);
+
+      try {
+        await _rtdb.patch(
+          'rooms/$roomCode/participants/$localPeerId',
+          {'screenSharing': true, 'screenStreamId': stream.id},
+        );
+      } catch (_) {}
+
+      return true;
+    } catch (e) {
+      onError?.call('Ekran paylaşımı başlatılamadı: $e');
+      return false;
+    }
+  }
+
+  /// Aktif ekran paylaşımını durdurur ve tüm aktif eşlerden kaldırır.
+  Future<void> stopScreenShare() async {
+    if (!_isScreenSharing && _localScreenStream == null) return;
+
+    _isScreenSharing = false;
+    final stream = _localScreenStream;
+    _localScreenStream = null;
+
+    for (final session in _sessions.values) {
+      final pc = session.pc;
+      if (pc != null && session.screenSenders.isNotEmpty) {
+        for (final sender in List<RTCRtpSender>.from(session.screenSenders)) {
+          try {
+            await pc.removeTrack(sender);
+          } catch (_) {}
+        }
+        session.screenSenders.clear();
+        await _renegotiateOffer(session);
+      } else {
+        session.screenSenders.clear();
+      }
+    }
+
+    if (stream != null) {
+      await _disposeStream(stream);
+    }
+
+    onLocalScreenStreamChanged?.call(null);
+
+    try {
+      await _rtdb.patch(
+        'rooms/$roomCode/participants/$localPeerId',
+        {'screenSharing': false, 'screenStreamId': null},
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _attachScreenStreamToSession(
+    _PeerSession session,
+    MediaStream stream,
+  ) async {
+    final pc = session.pc;
+    if (pc == null || _disposed) return;
+
+    for (final track in stream.getTracks()) {
+      final sender = await pc.addTrack(track, stream);
+      session.screenSenders.add(sender);
+      if (track.kind == 'video') {
+        await _applyVideoSenderLimit(sender, isScreen: true);
+      }
+    }
+    await _renegotiateOffer(session);
+  }
+
+  Future<void> _initLocalAudio() async {
+    if (_localAudioStream != null && _localAudioTrack != null) {
+      _localAudioTrack!.enabled = _micEnabled;
+      return;
+    }
+
+    final stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+      'audio': <String, dynamic>{
+        'echoCancellation': true,
+        'noiseSuppression': true,
+        'autoGainControl': true,
+        'channelCount': 1,
+      },
+      'video': false,
+    });
+    _localAudioStream = stream;
+
+    final audioTracks = stream.getAudioTracks();
+    if (audioTracks.isEmpty) {
+      throw StateError('Mikrofon ses izi alınamadı.');
+    }
+
+    _localAudioTrack = audioTracks.first;
+    _localAudioTrack!.enabled = _micEnabled;
+  }
+
+  Future<void> _createPeerConnectionForSession(_PeerSession session) async {
+    final config = await _iceServerService.buildRtcConfiguration();
+    final pc = await createPeerConnection(config);
+    session.pc = pc;
+
+    final audioStream = _localAudioStream;
+    final audioTrack = _localAudioTrack;
+    if (audioStream != null && audioTrack != null) {
+      session.audioSender = await pc.addTrack(audioTrack, audioStream);
+    }
+
+    final camStream = _localCameraStream;
+    if (camStream != null && _camEnabled) {
+      final camTracks = camStream.getVideoTracks();
+      if (camTracks.isNotEmpty) {
+        session.cameraSender = await pc.addTrack(camTracks.first, camStream);
+      }
+    }
+
+    final screenStream = _localScreenStream;
+    if (screenStream != null && _isScreenSharing) {
+      session.screenSenders.clear();
+      for (final screenTrack in screenStream.getTracks()) {
+        final sender = await pc.addTrack(screenTrack, screenStream);
+        session.screenSenders.add(sender);
+      }
+    }
+
+    pc.onTrack = (RTCTrackEvent event) {
+      if (_disposed || event.track.kind != 'video') return;
+      final stream = event.streams.isNotEmpty ? event.streams.first : null;
+      if (stream == null) return;
+
+      final isCamera = session.remoteCameraStreamId != null &&
+          stream.id == session.remoteCameraStreamId;
+      final isScreen = session.remoteScreenStreamId != null &&
+          stream.id == session.remoteScreenStreamId;
+
+      if (isCamera ||
+          (!isScreen &&
+              session.remoteScreenStream == null &&
+              session.remoteCameraStreamId != null)) {
+        session.remoteCameraStream = stream;
+        _emitRemoteCameraStreams();
+
+        event.track.onEnded = () {
+          if (_disposed) return;
+          if (session.remoteCameraStream?.id == stream.id) {
+            session.remoteCameraStream = null;
+            _emitRemoteCameraStreams();
+          }
+        };
+      } else {
+        session.remoteScreenStream = stream;
+        _emitRemoteScreenStreams();
+
+        event.track.onEnded = () {
+          if (_disposed) return;
+          if (session.remoteScreenStream?.id == stream.id) {
+            session.remoteScreenStream = null;
+            _emitRemoteScreenStreams();
+          }
+        };
+      }
+    };
+
+    pc.onRemoveStream = (MediaStream stream) {
+      if (_disposed) return;
+      if (session.remoteScreenStream?.id == stream.id) {
+        session.remoteScreenStream = null;
+        _emitRemoteScreenStreams();
+      }
+      if (session.remoteCameraStream?.id == stream.id) {
+        session.remoteCameraStream = null;
+        _emitRemoteCameraStreams();
+      }
+    };
+
+    pc.onIceCandidate = (RTCIceCandidate candidate) {
+      if (_disposed || candidate.candidate == null) return;
+      unawaited(_sendIceCandidate(session, candidate));
+    };
+
+    pc.onConnectionState = (RTCPeerConnectionState state) {
+      if (_disposed) return;
+      switch (state) {
+        case RTCPeerConnectionState.RTCPeerConnectionStateConnected:
+          session.state = VoiceConnectionState.connected;
+          unawaited(_applySessionSenderParameters(session));
+          _emitAggregateState();
+          break;
+        case RTCPeerConnectionState.RTCPeerConnectionStateConnecting:
+          session.state = VoiceConnectionState.connecting;
+          _emitAggregateState();
+          break;
+        case RTCPeerConnectionState.RTCPeerConnectionStateDisconnected:
+          session.state = VoiceConnectionState.reconnecting;
+          _emitAggregateState();
+          break;
+        case RTCPeerConnectionState.RTCPeerConnectionStateFailed:
+          session.state = VoiceConnectionState.failed;
+          _emitAggregateState();
+          break;
+        case RTCPeerConnectionState.RTCPeerConnectionStateClosed:
+        case RTCPeerConnectionState.RTCPeerConnectionStateNew:
+          break;
+      }
+    };
+
+    pc.onIceConnectionState = (RTCIceConnectionState state) {
+      if (_disposed) return;
+      if (state == RTCIceConnectionState.RTCIceConnectionStateConnected ||
+          state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
+        session.state = VoiceConnectionState.connected;
+        unawaited(_applySessionSenderParameters(session));
+        _emitAggregateState();
+      } else if (state ==
+          RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        session.state = VoiceConnectionState.reconnecting;
+        _emitAggregateState();
+      } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
+        session.state = VoiceConnectionState.failed;
+        _emitAggregateState();
+      }
+    };
+  }
+
+  void _listenToSessionSignaling(_PeerSession session) {
+    session.signalSub = _rtdb.listen(_pairRoot(session.pairKey)).listen(
+      (event) {
+        if (_disposed || session.pc == null) return;
+        unawaited(_handleSignalingEvent(session, event));
+      },
+      onError: (_) {},
+    );
+
+    session.remoteCandidatesSub = _rtdb
+        .listen(_candidatesPath(session.pairKey, session.remotePeerId))
+        .listen(
+      (event) {
+        if (_disposed || session.pc == null) return;
+        unawaited(_handleRemoteCandidateEvent(session, event));
+      },
+      onError: (_) {},
+    );
+  }
+
+  Future<void> _handleSignalingEvent(
+    _PeerSession session,
+    FirebaseSseEvent event,
+  ) async {
+    if (!event.isPut && !event.isPatch) return;
+    final path = event.path;
+    final data = event.data;
+
+    if (path == '/' && data is Map) {
+      if (data['offer'] is Map) {
+        await _handleOffer(session, data['offer'] as Map);
+      }
+      if (data['answer'] is Map) {
+        await _handleAnswer(session, data['answer'] as Map);
+      }
+      return;
+    }
+
+    if (path == '/offer' && data is Map) {
+      await _handleOffer(session, data);
+    } else if (path == '/answer' && data is Map) {
+      await _handleAnswer(session, data);
+    }
+  }
+
+  Future<void> _createAndSendOffer(_PeerSession session) async {
+    final pc = session.pc;
+    if (pc == null || _disposed) return;
+
+    await _safeDelete(_offerPath(session.pairKey));
+    await _safeDelete(_answerPath(session.pairKey));
+    await _safeDelete(_candidatesPath(session.pairKey, localPeerId));
+
+    await _renegotiateOffer(session);
+  }
+
+  Future<void> _renegotiateOffer(_PeerSession session) async {
+    final pc = session.pc;
+    if (pc == null || _disposed) return;
+
+    try {
+      final offer = await pc.createOffer({
+        'offerToReceiveAudio': true,
+        'offerToReceiveVideo': true,
+      });
+      final tunedSdp = tuneOpusSdp(
+        offer.sdp ?? '',
+        maxAverageBitrateBps: maxAudioBitrateBps,
+      );
+      final tunedOffer = RTCSessionDescription(tunedSdp, offer.type);
+
+      await pc.setLocalDescription(tunedOffer);
+      await _rtdb.set(_offerPath(session.pairKey), {
+        'sdp': tunedOffer.sdp,
+        'type': tunedOffer.type,
+        'from': localPeerId,
+        'createdAt': DateTime.now().millisecondsSinceEpoch,
+      });
+    } catch (e) {
+      onError?.call('Bağlantı eşitlemesi başarısız: $e');
+    }
+  }
+
+  Future<void> _handleOffer(
+    _PeerSession session,
+    Map<dynamic, dynamic> offerMap,
+  ) async {
+    if (_disposed || offerMap['from'] != session.remotePeerId) return;
+
+    final createdAt = offerMap['createdAt'] is int
+        ? offerMap['createdAt'] as int
+        : 0;
+    if (createdAt != 0 && createdAt <= session.lastHandledOfferCreatedAt) {
+      return;
+    }
+
+    final sdp = offerMap['sdp'];
+    final type = offerMap['type'];
+    final pc = session.pc;
+    if (sdp is! String || type is! String || pc == null) return;
+
+    final previous = session.lastHandledOfferCreatedAt;
+    session.lastHandledOfferCreatedAt = createdAt == 0 ? 1 : createdAt;
+
+    try {
+      if (!session.remoteDescriptionSet) {
+        await _safeDelete(_candidatesPath(session.pairKey, localPeerId));
+      }
+
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
+      session.remoteDescriptionSet = true;
+      await _flushPendingCandidates(session);
+
+      final answer = await pc.createAnswer({
+        'offerToReceiveAudio': true,
+        'offerToReceiveVideo': true,
+      });
+      final tunedSdp = tuneOpusSdp(
+        answer.sdp ?? '',
+        maxAverageBitrateBps: maxAudioBitrateBps,
+      );
+      final tunedAnswer = RTCSessionDescription(tunedSdp, answer.type);
+
+      await pc.setLocalDescription(tunedAnswer);
+      await _rtdb.set(_answerPath(session.pairKey), {
+        'sdp': tunedAnswer.sdp,
+        'type': tunedAnswer.type,
+        'from': localPeerId,
+        'createdAt': DateTime.now().millisecondsSinceEpoch,
+      });
+    } catch (e) {
+      session.lastHandledOfferCreatedAt = previous;
+      session.state = VoiceConnectionState.failed;
+      _emitAggregateState();
+      onError?.call('Ses daveti yanıtlanamadı: $e');
+    }
+  }
+
+  Future<void> _handleAnswer(
+    _PeerSession session,
+    Map<dynamic, dynamic> answerMap,
+  ) async {
+    if (_disposed || answerMap['from'] != session.remotePeerId) return;
+
+    final createdAt = answerMap['createdAt'] is int
+        ? answerMap['createdAt'] as int
+        : 0;
+    if (createdAt != 0 && createdAt <= session.lastHandledAnswerCreatedAt) {
+      return;
+    }
+
+    final sdp = answerMap['sdp'];
+    final type = answerMap['type'];
+    final pc = session.pc;
+    if (sdp is! String || type is! String || pc == null) return;
+
+    final previous = session.lastHandledAnswerCreatedAt;
+    session.lastHandledAnswerCreatedAt = createdAt == 0 ? 1 : createdAt;
+
+    try {
+      await pc.setRemoteDescription(RTCSessionDescription(sdp, type));
+      session.remoteDescriptionSet = true;
+      await _flushPendingCandidates(session);
+    } catch (e) {
+      session.lastHandledAnswerCreatedAt = previous;
+      session.state = VoiceConnectionState.failed;
+      _emitAggregateState();
+      onError?.call('Ses yanıtı işlenemedi: $e');
+    }
+  }
+
+  Future<void> _handleRemoteCandidateEvent(
+    _PeerSession session,
+    FirebaseSseEvent event,
+  ) async {
+    if (!event.isPut && !event.isPatch) return;
+    final data = event.data;
+    if (data == null) return;
+
+    if (event.path == '/' && data is Map) {
+      for (final entry in data.entries) {
+        if (entry.value is Map) {
+          await _addCandidateOnce(
+            session,
+            entry.key.toString(),
+            entry.value as Map,
+          );
+        }
+      }
+      return;
+    }
+
+    final key = event.path.replaceFirst('/', '');
+    if (key.isNotEmpty && data is Map) {
+      await _addCandidateOnce(session, key, data);
+    }
+  }
+
+  Future<void> _addCandidateOnce(
+    _PeerSession session,
+    String key,
+    Map<dynamic, dynamic> map,
+  ) async {
+    if (session.processedCandidateKeys.contains(key)) return;
+    session.processedCandidateKeys.add(key);
+
+    final candidateStr = map['candidate'];
+    if (candidateStr is! String || candidateStr.isEmpty) return;
+
+    final candidate = RTCIceCandidate(
+      candidateStr,
+      map['sdpMid'] as String?,
+      map['sdpMLineIndex'] is int ? map['sdpMLineIndex'] as int : null,
+    );
+
+    if (!session.remoteDescriptionSet || session.pc == null) {
+      session.pendingRemoteCandidates.add(candidate);
+      return;
+    }
+
+    try {
+      await session.pc!.addCandidate(candidate);
+    } catch (_) {}
+  }
+
+  Future<void> _flushPendingCandidates(_PeerSession session) async {
+    final pc = session.pc;
+    if (pc == null || session.pendingRemoteCandidates.isEmpty) return;
+
+    final list = List<RTCIceCandidate>.from(session.pendingRemoteCandidates);
+    session.pendingRemoteCandidates.clear();
+    for (final candidate in list) {
+      try {
+        await pc.addCandidate(candidate);
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _sendIceCandidate(
+    _PeerSession session,
+    RTCIceCandidate candidate,
+  ) async {
+    try {
+      await _rtdb.push(_candidatesPath(session.pairKey, localPeerId), {
+        'candidate': candidate.candidate,
+        'sdpMid': candidate.sdpMid,
+        'sdpMLineIndex': candidate.sdpMLineIndex,
+      });
+    } catch (_) {}
+  }
+
+  void _startStatsPolling() {
+    if (_statsTimer != null) return;
+    _lastBytesSent = 0;
+    _lastBytesReceived = 0;
+    _lastStatsTimestamp = null;
+
+    _statsTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => unawaited(_collectStats()),
+    );
+  }
+
+  void _stopStatsPolling() {
+    _statsTimer?.cancel();
+    _statsTimer = null;
+    _lastBytesSent = 0;
+    _lastBytesReceived = 0;
+    _lastStatsTimestamp = null;
+    onStatsUpdated?.call(ConnectionStats.empty);
+  }
+
+  Future<void> _collectStats() async {
+    if (_disposed || _sessions.isEmpty) return;
+
+    int totalSent = 0;
+    int totalReceived = 0;
+    int? maxPingMs;
+
+    for (final session in List<_PeerSession>.from(_sessions.values)) {
+      final pc = session.pc;
+      if (pc == null) continue;
+      try {
+        final reports = await pc.getStats();
+        for (final report in reports) {
+          final values = report.values;
+          if (report.type == 'outbound-rtp') {
+            final bytes = _asInt(values['bytesSent']);
+            if (bytes != null) totalSent += bytes;
+          } else if (report.type == 'inbound-rtp') {
+            final bytes = _asInt(values['bytesReceived']);
+            if (bytes != null) totalReceived += bytes;
+          } else if (report.type == 'candidate-pair' &&
+              values['state'] == 'succeeded' &&
+              (values['nominated'] == true || values['selected'] == true)) {
+            final rttSec = _asDouble(values['currentRoundTripTime']);
+            if (rttSec != null) {
+              final ms = (rttSec * 1000).round();
+              if (maxPingMs == null || ms > maxPingMs) {
+                maxPingMs = ms;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    final now = DateTime.now();
+    double uploadKBps = 0;
+    double downloadKBps = 0;
+
+    final prevTime = _lastStatsTimestamp;
+    if (prevTime != null) {
+      final elapsedSec = now.difference(prevTime).inMilliseconds / 1000.0;
+      if (elapsedSec > 0) {
+        final deltaSent = (totalSent - _lastBytesSent).clamp(0, totalSent);
+        final deltaRecv =
+            (totalReceived - _lastBytesReceived).clamp(0, totalReceived);
+        uploadKBps = (deltaSent / 1024.0) / elapsedSec;
+        downloadKBps = (deltaRecv / 1024.0) / elapsedSec;
+      }
+    }
+
+    _lastBytesSent = totalSent;
+    _lastBytesReceived = totalReceived;
+    _lastStatsTimestamp = now;
+
+    if (!_disposed) {
+      onStatsUpdated?.call(
+        ConnectionStats(
+          uploadKBps: uploadKBps,
+          downloadKBps: downloadKBps,
+          pingMs: maxPingMs,
+        ),
+      );
+    }
+  }
+
+  int? _asInt(dynamic value) {
+    if (value is int) return value;
+    if (value is double) return value.round();
+    if (value is String) return int.tryParse(value);
+    return null;
+  }
+
+  double? _asDouble(dynamic value) {
+    if (value is double) return value;
+    if (value is int) return value.toDouble();
+    if (value is String) return double.tryParse(value);
+    return null;
+  }
+
+  /// SDP içindeki Opus `fmtp` satırını ultra düşük veri tüketimi için ayarlar.
+  static String tuneOpusSdp(
+    String sdp, {
+    int maxAverageBitrateBps = 20000,
+  }) {
+    if (sdp.isEmpty) return sdp;
+
+    final clampedBitrate = maxAverageBitrateBps.clamp(16000, 24000);
+    final lines = sdp.split('\r\n');
+
+    String? opusPayloadType;
+    final opusRegex =
+        RegExp(r'^a=rtpmap:(\d+)\s+opus/48000', caseSensitive: false);
+    for (final line in lines) {
+      final match = opusRegex.firstMatch(line);
+      if (match != null) {
+        opusPayloadType = match.group(1);
+        break;
+      }
+    }
+
+    if (opusPayloadType == null) return sdp;
+
+    final fmtpPrefix = 'a=fmtp:$opusPayloadType ';
+    final targetParams = <String, String>{
+      'minptime': '10',
+      'useinbandfec': '1',
+      'usedtx': '1',
+      'stereo': '0',
+      'maxaveragebitrate': '$clampedBitrate',
+    };
+
+    bool fmtpUpdated = false;
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (!line.startsWith(fmtpPrefix)) continue;
+
+      final paramStr = line.substring(fmtpPrefix.length).trim();
+      final params = <String, String>{};
+      if (paramStr.isNotEmpty) {
+        for (final pair in paramStr.split(';')) {
+          final idx = pair.indexOf('=');
+          if (idx > 0) {
+            params[pair.substring(0, idx).trim()] =
+                pair.substring(idx + 1).trim();
+          }
+        }
+      }
+
+      params.addAll(targetParams);
+      final merged = params.entries.map((e) => '${e.key}=${e.value}').join(';');
+      lines[i] = '$fmtpPrefix$merged';
+      fmtpUpdated = true;
+      break;
+    }
+
+    if (!fmtpUpdated) {
+      final rtpmapIndex = lines.indexWhere(
+        (l) => l.startsWith('a=rtpmap:$opusPayloadType '),
+      );
+      if (rtpmapIndex != -1) {
+        final merged =
+            targetParams.entries.map((e) => '${e.key}=${e.value}').join(';');
+        lines.insert(rtpmapIndex + 1, '$fmtpPrefix$merged');
+      }
+    }
+
+    return lines.join('\r\n');
+  }
+
+  Future<void> _closeSession(
+    String remotePeerId, {
+    required bool clearRemoteData,
+  }) async {
+    final session = _sessions.remove(remotePeerId);
+    if (session == null) return;
+
+    await session.signalSub?.cancel();
+    session.signalSub = null;
+    await session.remoteCandidatesSub?.cancel();
+    session.remoteCandidatesSub = null;
+
+    final pc = session.pc;
+    session.pc = null;
+    session.audioSender = null;
+    session.cameraSender = null;
+    session.screenSenders.clear();
+
+    if (session.remoteCameraStream != null) {
+      session.remoteCameraStream = null;
+      _emitRemoteCameraStreams();
+    }
+    if (session.remoteScreenStream != null) {
+      session.remoteScreenStream = null;
+      _emitRemoteScreenStreams();
+    }
+
+    if (pc != null) {
+      try {
+        await pc.close();
+      } catch (_) {}
+    }
+
+    if (clearRemoteData) {
+      await _safeDelete(_pairRoot(session.pairKey));
+    }
+
+    _emitAggregateState();
+  }
+
+  Future<void> _disposeStream(MediaStream stream) async {
+    for (final track in stream.getTracks()) {
+      try {
+        await track.stop();
+      } catch (_) {}
+    }
+    try {
+      await stream.dispose();
+    } catch (_) {}
+  }
+
+  Future<void> _safeDelete(String path) async {
+    try {
+      await _rtdb.delete(path);
+    } catch (_) {}
+  }
+
+  /// Tüm mesh bağlantılarını, mikrofon/kamera/ekran akışlarını ve sinyalleşmeyi temizler.
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+
+    _stopStatsPolling();
+
+    _camEnabled = false;
+    final camStream = _localCameraStream;
+    _localCameraStream = null;
+    if (camStream != null) {
+      await _disposeStream(camStream);
+    }
+
+    _isScreenSharing = false;
+    final screenStream = _localScreenStream;
+    _localScreenStream = null;
+    if (screenStream != null) {
+      await _disposeStream(screenStream);
+    }
+
+    final peerIds = List<String>.from(_sessions.keys);
+    for (final id in peerIds) {
+      await _closeSession(id, clearRemoteData: true);
+    }
+
+    final track = _localAudioTrack;
+    _localAudioTrack = null;
+    if (track != null) {
+      try {
+        await track.stop();
+      } catch (_) {}
+    }
+
+    final audioStream = _localAudioStream;
+    _localAudioStream = null;
+    if (audioStream != null) {
+      try {
+        await audioStream.dispose();
+      } catch (_) {}
+    }
+
+    _iceServerService.dispose();
+  }
+}

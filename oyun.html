@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>chatline — Oyun Teması</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #171C2B;
+      --surface: #232A3D;
+      --surface-2: #2C354D;
+      --text: #EEF1F8;
+      --muted: #98A3BE;
+      --border: rgba(238, 241, 248, 0.08);
+      --orange: #FF7A1A;
+      --orange-soft: #FFB36B;
+      --on-orange: #1A1006;
+      --cyan: #3DD6D0;
+      --danger: #E5484D;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'IBM Plex Sans', system-ui, sans-serif;
+      background: #0F131E;
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px;
+      gap: 12px;
+    }
+
+    .preview-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      padding: 7px 14px;
+      border-radius: 12px;
+    }
+    .preview-group {
+      display: flex;
+      gap: 4px;
+      background: var(--bg);
+      padding: 3px;
+      border-radius: 8px;
+    }
+    .preview-btn {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .preview-btn.active {
+      background: var(--orange);
+      color: var(--on-orange);
+    }
+
+    .app-frame {
+      width: 100%;
+      max-width: 1200px;
+      height: 700px;
+      background: var(--bg);
+      border-radius: 16px;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      box-shadow: 0 28px 65px rgba(0, 0, 0, 0.5);
+      transition: max-width 0.3s ease, height 0.3s ease;
+    }
+    .app-frame.mobile {
+      max-width: 390px;
+      height: 780px;
+      border-radius: 30px;
+      border-width: 6px;
+      border-color: #2B3349;
+    }
+
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      position: relative;
+    }
+
+    /* Sol ince menü */
+    .rail {
+      width: 62px;
+      background: #121623;
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 12px 0;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .app-frame.mobile .rail { width: 48px; }
+    .rail-logo {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: var(--orange);
+      color: var(--on-orange);
+      font-weight: 700;
+      font-size: 16px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 6px;
+    }
+    .rail-btn {
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    .rail-btn:hover { background: var(--surface); color: var(--text); }
+    .rail-btn.active {
+      background: rgba(255, 122, 26, 0.16);
+      color: var(--orange);
+      border-color: rgba(255, 122, 26, 0.45);
+    }
+    .rail-btn svg { width: 19px; height: 19px; }
+    .rail-spacer { flex: 1; }
+    .rail-btn.danger {
+      background: var(--danger);
+      color: #FFFFFF;
+    }
+
+    /* Orta sahne */
+    .center-pane {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+    }
+    .status-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 14px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      font-size: 12.5px;
+      flex-wrap: wrap;
+    }
+    .room-label {
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .room-code-btn {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--orange-soft);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .metrics {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .metric-chip {
+      background: var(--bg);
+      border: 1px solid rgba(61, 214, 208, 0.35);
+      color: var(--cyan);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 6px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .stage {
+      flex: 1;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      position: relative;
+    }
+
+    /* Bekleme */
+    .waiting-box {
+      flex: 1;
+      border: 1px dashed rgba(61, 214, 208, 0.35);
+      border-radius: 12px;
+      background: var(--surface);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      text-align: center;
+      padding: 20px;
+    }
+    .waiting-box strong { font-size: 17px; }
+    .waiting-box span { font-size: 13px; color: var(--muted); }
+
+    /* Ekran paylaşımı */
+    .screen-box {
+      flex: 1;
+      display: none;
+      border-radius: 12px;
+      background:
+        linear-gradient(125deg, #1E2740 0%, #111626 60%, #1A242D 100%);
+      border: 1px solid rgba(61, 214, 208, 0.35);
+      position: relative;
+      overflow: hidden;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .screen-badge {
+      background: rgba(255, 122, 26, 0.16);
+      border: 1px solid rgba(255, 122, 26, 0.45);
+      color: var(--orange-soft);
+      font-size: 11px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 6px;
+      letter-spacing: 0.08em;
+    }
+    .screen-title { font-size: 24px; font-weight: 700; }
+    .screen-sub { font-size: 12.5px; color: var(--muted); }
+    .app-frame.mobile .screen-title { font-size: 18px; }
+
+    /* Sağ sohbet / geçmiş */
+    .right-panel {
+      width: 280px;
+      background: var(--surface);
+      border-left: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .right-panel.closed { display: none; }
+    .app-frame.mobile .right-panel {
+      position: absolute;
+      inset: 0 0 0 48px;
+      width: auto;
+      z-index: 25;
+    }
+    .panel-head {
+      padding: 11px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .panel-head button {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 18px;
+      cursor: pointer;
+    }
+    .panel-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .chat-line {
+      font-size: 12.5px;
+      line-height: 1.4;
+      background: var(--surface-2);
+      padding: 8px 10px;
+      border-radius: 8px;
+    }
+    .chat-line strong { color: var(--cyan); font-size: 11.5px; display: block; margin-bottom: 2px; }
+    .chat-line.me strong { color: var(--orange-soft); }
+    .chat-form {
+      padding: 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      gap: 6px;
+    }
+    .chat-form input {
+      flex: 1;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12.5px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      outline: none;
+    }
+    .chat-form button {
+      border: none;
+      background: var(--orange);
+      color: var(--on-orange);
+      font-family: inherit;
+      font-weight: 700;
+      font-size: 12px;
+      padding: 0 12px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    /* Alt ses şeridi */
+    .voice-strip {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      padding: 9px 14px;
+      background: #121623;
+      border-top: 1px solid var(--border);
+    }
+    .voice-controls {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 7px;
+    }
+    .v-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 11px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: 0.15s;
+    }
+    .v-btn:hover { background: var(--surface-2); }
+    .v-btn.primary {
+      background: var(--orange);
+      border-color: var(--orange);
+      color: var(--on-orange);
+      font-weight: 700;
+    }
+    .v-btn.ptt.active {
+      background: var(--cyan);
+      border-color: var(--cyan);
+      color: #0D1C1C;
+    }
+    .v-btn.off {
+      background: rgba(229, 72, 77, 0.18);
+      border-color: rgba(229, 72, 77, 0.45);
+      color: #FF9497;
+    }
+    .v-btn svg { width: 14px; height: 14px; }
+    .quality-select {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 7px 8px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .volume-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .volume-group input[type="range"] {
+      width: 96px;
+      accent-color: var(--orange);
+      cursor: pointer;
+    }
+    .vol-val {
+      color: var(--text);
+      width: 34px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .app-frame.connected .waiting-box { display: none; }
+    .app-frame.connected .screen-box { display: flex; }
+    .app-frame.mobile .hide-mobile { display: none; }
+
+    .toast {
+      position: absolute;
+      left: 50%;
+      bottom: 66px;
+      transform: translateX(-50%);
+      background: var(--surface-2);
+      border: 1px solid rgba(255, 122, 26, 0.5);
+      color: var(--text);
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 600;
+      opacity: 0;
+      pointer-events: none;
+      transition: 0.2s;
+      z-index: 40;
+    }
+    .toast.show { opacity: 1; }
+  </style>
+</head>
+<body>
+  <div class="preview-toolbar">
+    <div class="preview-group">
+      <button class="preview-btn active" data-view="pc">PC Görünüm</button>
+      <button class="preview-btn" data-view="mobile">Mobil Görünüm</button>
+    </div>
+    <div class="preview-group">
+      <button class="preview-btn" data-state="waiting">Karşı Taraf Bekleniyor</button>
+      <button class="preview-btn active" data-state="connected">İkimiz Bağlıyız + Ekran</button>
+    </div>
+  </div>
+
+  <div class="app-frame connected" id="app">
+    <div class="workspace">
+      <!-- Sol ince menü -->
+      <nav class="rail">
+        <div class="rail-logo">C</div>
+        <button class="rail-btn active" id="watchBtn" title="Birlikte izle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+        </button>
+        <button class="rail-btn" id="chatToggleBtn" title="Sohbet">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        </button>
+        <button class="rail-btn" id="historyToggleBtn" title="Geçmiş">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
+        </button>
+        <div class="rail-spacer"></div>
+        <button class="rail-btn danger" id="leaveBtn" title="Odadan ayrıl">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+        </button>
+      </nav>
+
+      <!-- Orta sahne -->
+      <div class="center-pane">
+        <div class="status-strip">
+          <div class="room-label">
+            <span>chatline</span>
+            <button class="room-code-btn" id="copyCodeBtn" title="Oda kodunu kopyala">#2148 Kopyala</button>
+          </div>
+          <div class="metrics">
+            <span class="metric-chip">24 ms</span>
+            <span class="metric-chip">60 FPS</span>
+          </div>
+        </div>
+
+        <div class="stage">
+          <div class="waiting-box">
+            <strong>Diğer oyuncu bekleniyor...</strong>
+            <span>Oda kodu paylaşıldığında ekran ve ses otomatik açılır.</span>
+          </div>
+          <div class="screen-box">
+            <span class="screen-badge">CANLI EKRAN</span>
+            <div class="screen-title">Euro Truck Simulator 2</div>
+            <div class="screen-sub">Canlı yayın · Sistem sesi açık</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Sağ sohbet / geçmiş paneli -->
+      <aside class="right-panel" id="chatPanel">
+        <div class="panel-head">
+          <span>Sohbet</span>
+          <button data-close="chatPanel">×</button>
+        </div>
+        <div class="panel-body" id="chatMessages">
+          <div class="chat-line"><strong>Misafir</strong>Sağa sinyal ver, o çıkıştan dön!</div>
+          <div class="chat-line me"><strong>Sen</strong>Gördüm, yavaşlıyorum</div>
+        </div>
+        <form class="chat-form" id="chatForm">
+          <input id="chatInput" type="text" placeholder="Mesaj yaz..." />
+          <button type="submit">Gönder</button>
+        </form>
+      </aside>
+
+      <aside class="right-panel closed" id="historyPanel">
+        <div class="panel-head">
+          <span>Geçmiş</span>
+          <button data-close="historyPanel">×</button>
+        </div>
+        <div class="panel-body">
+          <div class="chat-line"><strong>ETS 2 Konvoy</strong>Bugün · 1 sa 15 dk</div>
+          <div class="chat-line"><strong>Valorant Özel</strong>Dün · 54 dk</div>
+          <div class="chat-line"><strong>Film Gecesi</strong>Cuma · 2 sa 02 dk</div>
+        </div>
+      </aside>
+    </div>
+
+    <!-- Alt ses şeridi -->
+    <footer class="voice-strip">
+      <div class="voice-controls">
+        <button class="v-btn" id="micBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/></svg>
+          <span class="hide-mobile">Mikrofon</span>
+        </button>
+        <button class="v-btn ptt" id="pttBtn" title="Basılı tutarak konuş">
+          <span>Bas-Konuş</span>
+        </button>
+        <button class="v-btn" id="camBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
+          <span class="hide-mobile">Kamera</span>
+        </button>
+        <button class="v-btn primary" id="shareBtn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/></svg>
+          <span class="hide-mobile">Ekran</span>
+        </button>
+        <select class="quality-select" id="qualitySelect" title="Yayın kalitesi">
+          <option>Tasarruf</option>
+          <option selected>Standart</option>
+          <option>Yüksek</option>
+        </select>
+      </div>
+      <div class="volume-group">
+        <span>Katılımcı sesi</span>
+        <input type="range" id="volRange" min="0" max="100" value="85" />
+        <span class="vol-val" id="volVal">%85</span>
+      </div>
+    </footer>
+
+    <div class="toast" id="toast"></div>
+  </div>
+
+  <script>
+    const app = document.getElementById('app');
+    const toast = document.getElementById('toast');
+    const chatPanel = document.getElementById('chatPanel');
+    const historyPanel = document.getElementById('historyPanel');
+
+    function showToast(msg) {
+      toast.textContent = msg;
+      toast.classList.add('show');
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => toast.classList.remove('show'), 2000);
+    }
+
+    document.querySelectorAll('[data-view]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-view]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        app.classList.toggle('mobile', btn.dataset.view === 'mobile');
+      });
+    });
+
+    document.querySelectorAll('[data-state]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('[data-state]').forEach((b) => b.classList.remove('active'));
+        btn.classList.add('active');
+        app.classList.toggle('connected', btn.dataset.state === 'connected');
+      });
+    });
+
+    function toggleRight(target) {
+      const other = target === chatPanel ? historyPanel : chatPanel;
+      const opening = target.classList.contains('closed');
+      other.classList.add('closed');
+      target.classList.toggle('closed', !opening);
+    }
+    document.getElementById('chatToggleBtn').addEventListener('click', () => toggleRight(chatPanel));
+    document.getElementById('historyToggleBtn').addEventListener('click', () => toggleRight(historyPanel));
+    document.querySelectorAll('[data-close]').forEach((b) => {
+      b.addEventListener('click', () => document.getElementById(b.dataset.close).classList.add('closed'));
+    });
+
+    document.getElementById('watchBtn').addEventListener('click', (e) => {
+      e.currentTarget.classList.toggle('active');
+      showToast('Birlikte izle açıldı');
+    });
+    document.getElementById('micBtn').addEventListener('click', (e) => {
+      const off = e.currentTarget.classList.toggle('off');
+      showToast(off ? 'Mikrofon kapalı' : 'Mikrofon açık');
+    });
+    document.getElementById('camBtn').addEventListener('click', (e) => {
+      const on = e.currentTarget.classList.toggle('primary');
+      showToast(on ? 'Kamera açıldı' : 'Kamera kapatıldı');
+    });
+    document.getElementById('shareBtn').addEventListener('click', (e) => {
+      const on = e.currentTarget.classList.toggle('primary');
+      showToast(on ? 'Ekran paylaşılıyor' : 'Ekran paylaşımı durduruldu');
+    });
+    document.getElementById('qualitySelect').addEventListener('change', (e) => showToast(`Kalite: ${e.target.value}`));
+    document.getElementById('copyCodeBtn').addEventListener('click', () => {
+      navigator.clipboard?.writeText('2148').catch(() => {});
+      showToast('Oda kodu kopyalandı: 2148');
+    });
+    document.getElementById('leaveBtn').addEventListener('click', () => showToast('Odadan ayrıldınız'));
+
+    // Bas-konuş
+    const pttBtn = document.getElementById('pttBtn');
+    const pttOn = () => pttBtn.classList.add('active');
+    const pttOff = () => pttBtn.classList.remove('active');
+    pttBtn.addEventListener('pointerdown', pttOn);
+    pttBtn.addEventListener('pointerup', pttOff);
+    pttBtn.addEventListener('pointerleave', pttOff);
+
+    // Karşı taraf ses seviyesi
+    const volRange = document.getElementById('volRange');
+    const volVal = document.getElementById('volVal');
+    volRange.addEventListener('input', () => {
+      volVal.textContent = `%${volRange.value}`;
+    });
+
+    // Sohbet
+    document.getElementById('chatForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.getElementById('chatInput');
+      const text = input.value.trim();
+      if (!text) return;
+      const div = document.createElement('div');
+      div.className = 'chat-line me';
+      div.innerHTML = `<strong>Sen</strong>${text.replace(/</g, '&lt;')}`;
+      const list = document.getElementById('chatMessages');
+      list.appendChild(div);
+      list.scrollTop = list.scrollHeight;
+      input.value = '';
+    });
+  </script>
+</body>
+</html>
