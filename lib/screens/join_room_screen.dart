@@ -1,12 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 
 import '../main.dart';
 import '../services/firebase_rtdb_service.dart';
+import '../services/presence_utils.dart';
 import '../services/profile_service.dart';
 import '../services/update_service.dart';
 import '../widgets/update_dialog.dart';
@@ -50,6 +50,7 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
 
   StreamSubscription<FirebaseSseEvent>? _membersSub;
   StreamSubscription<FirebaseSseEvent>? _versionSub;
+  Timer? _staleCheckTimer;
 
   bool _loadingProfile = true;
   UserProfile? _profile;
@@ -71,6 +72,7 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
 
   @override
   void dispose() {
+    _staleCheckTimer?.cancel();
     unawaited(_membersSub?.cancel());
     unawaited(_versionSub?.cancel());
     _nameController.dispose();
@@ -91,14 +93,6 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
     }
 
     setState(() => _loadingProfile = false);
-  }
-
-  String _generatePeerId() {
-    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-    final random = Random.secure();
-    final suffix =
-        List.generate(6, (_) => chars[random.nextInt(chars.length)]).join();
-    return '${DateTime.now().millisecondsSinceEpoch}_$suffix';
   }
 
   Future<void> _pickAvatar() async {
@@ -145,6 +139,8 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
   }
 
   Future<void> _switchAccount() async {
+    _staleCheckTimer?.cancel();
+    _staleCheckTimer = null;
     await _membersSub?.cancel();
     _membersSub = null;
     setState(() {
@@ -157,14 +153,24 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
 
   void _startListeningServer() {
     if (_membersSub != null) return;
+
+    unawaited(_refreshLobbyMembersAndPrune());
+    _staleCheckTimer?.cancel();
+    _staleCheckTimer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => unawaited(_refreshLobbyMembersAndPrune()),
+    );
+
     _membersSub = _rtdb.listen('rooms/$_serverId/participants').listen(
       (event) {
         if (!mounted) return;
+        final now = DateTime.now().millisecondsSinceEpoch;
+
         if (event.path == '/') {
           _members.clear();
           if (event.data is Map) {
             (event.data as Map).forEach((key, value) {
-              if (value is Map) {
+              if (value is Map && !PresenceUtils.isStale(value, nowMs: now)) {
                 _members[key.toString()] = _ServerMember(
                   name: (value['name'] as String?) ?? 'Misafir',
                   avatarBase64: value['avatarBase64'] as String?,
@@ -186,16 +192,59 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
             _members.remove(peerId);
           } else if (event.data is Map) {
             final value = event.data as Map;
-            _members[peerId] = _ServerMember(
-              name: (value['name'] as String?) ?? 'Misafir',
-              avatarBase64: value['avatarBase64'] as String?,
-            );
+            if (PresenceUtils.isStale(value, nowMs: now)) {
+              _members.remove(peerId);
+            } else {
+              _members[peerId] = _ServerMember(
+                name: (value['name'] as String?) ?? 'Misafir',
+                avatarBase64: value['avatarBase64'] as String?,
+              );
+            }
           }
           setState(() {});
+        } else {
+          // Alt alan güncellendiğinde (lastSeen, avatarBase64, name) tazele.
+          unawaited(_refreshLobbyMembersAndPrune());
         }
       },
       onError: (_) {},
     );
+  }
+
+  Future<void> _refreshLobbyMembersAndPrune() async {
+    try {
+      final raw = await _rtdb.get('rooms/$_serverId/participants');
+      if (!mounted) return;
+
+      final next = <String, _ServerMember>{};
+      if (raw is Map) {
+        final now = DateTime.now().millisecondsSinceEpoch;
+        raw.forEach((key, value) {
+          if (value is Map && !PresenceUtils.isStale(value, nowMs: now)) {
+            next[key.toString()] = _ServerMember(
+              name: (value['name'] as String?) ?? 'Misafir',
+              avatarBase64: value['avatarBase64'] as String?,
+            );
+          }
+        });
+
+        unawaited(
+          PresenceUtils.pruneStale(
+            rtdb: _rtdb,
+            roomCode: _serverId,
+            rawParticipants: raw,
+            ignorePeerId: _profile?.userId,
+          ),
+        );
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _members
+          ..clear()
+          ..addAll(next);
+      });
+    } catch (_) {}
   }
 
   Future<void> _initUpdateChecker() async {
@@ -276,7 +325,24 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
 
     try {
       final rawParticipants = await _rtdb.get('rooms/$_serverId/participants');
-      final activeCount = rawParticipants is Map ? rawParticipants.length : 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      var activeCount = 0;
+
+      if (rawParticipants is Map) {
+        await PresenceUtils.pruneStale(
+          rtdb: _rtdb,
+          roomCode: _serverId,
+          rawParticipants: rawParticipants,
+          ignorePeerId: profile.userId,
+        );
+        rawParticipants.forEach((key, value) {
+          if (key.toString() != profile.userId &&
+              value is Map &&
+              !PresenceUtils.isStale(value, nowMs: now)) {
+            activeCount++;
+          }
+        });
+      }
 
       if (activeCount >= _maxParticipants) {
         if (!mounted) return;
@@ -287,11 +353,13 @@ class _JoinRoomScreenState extends State<JoinRoomScreen> {
         return;
       }
 
-      final peerId = _generatePeerId();
+      // Her cihaz kalıcı profile.userId anahtarını kullanır (kendi kaydının üstüne yazar).
+      final peerId = profile.userId;
       await _rtdb.set('rooms/$_serverId/participants/$peerId', {
         'name': profile.name,
         'avatarBase64': profile.avatarBase64,
-        'joinedAt': DateTime.now().millisecondsSinceEpoch,
+        'joinedAt': now,
+        'lastSeen': now,
         'online': true,
         'micEnabled': true,
       });

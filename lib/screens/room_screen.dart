@@ -14,6 +14,7 @@ import '../services/background_service.dart';
 import '../services/chat_service.dart';
 import '../services/firebase_rtdb_service.dart';
 import '../services/history_service.dart';
+import '../services/presence_utils.dart';
 import '../services/profile_service.dart';
 import '../services/update_service.dart';
 import '../services/watch_party_service.dart';
@@ -120,6 +121,8 @@ class _RoomScreenState extends State<RoomScreen>
   late final AnimationController _pulseController;
 
   Timer? _autoHideTimer;
+  Timer? _heartbeatTimer;
+  int _heartbeatTick = 0;
   bool _controlsVisible = true;
   bool _isFullscreen = false;
   Offset? _camDragOffset;
@@ -295,7 +298,55 @@ class _RoomScreenState extends State<RoomScreen>
     unawaited(_initRenderers());
     unawaited(_initUpdateChecker());
     _startListening();
+    _startHeartbeat();
     unawaited(_initializePermissionsAndServices());
+  }
+
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    unawaited(_sendHeartbeat());
+    _heartbeatTimer = Timer.periodic(
+      PresenceUtils.heartbeatInterval,
+      (_) {
+        _heartbeatTick++;
+        unawaited(_sendHeartbeat());
+        if (_heartbeatTick % 2 == 0) {
+          unawaited(_pruneRemoteStale());
+        }
+      },
+    );
+  }
+
+  Future<void> _sendHeartbeat() async {
+    if (_isLeaving || !mounted) return;
+    try {
+      await _rtdb.patch(_myParticipantPath, {
+        'lastSeen': DateTime.now().millisecondsSinceEpoch,
+        'online': true,
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _pruneRemoteStale() async {
+    if (_isLeaving || !mounted) return;
+    try {
+      final raw = await _rtdb.get(_participantsPath);
+      if (raw is! Map) return;
+      final deadIds = await PresenceUtils.pruneStale(
+        rtdb: _rtdb,
+        roomCode: widget.roomCode,
+        rawParticipants: raw,
+        ignorePeerId: widget.peerId,
+      );
+      if (deadIds.isNotEmpty && mounted) {
+        setState(() {
+          for (final id in deadIds) {
+            _participants.remove(id);
+          }
+        });
+        _syncVoiceConnection();
+      }
+    } catch (_) {}
   }
 
   Future<void> _loadLocalPreferences() async {
@@ -494,6 +545,7 @@ class _RoomScreenState extends State<RoomScreen>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _autoHideTimer?.cancel();
+    _heartbeatTimer?.cancel();
     _pulseController.dispose();
     _chatInputController.dispose();
     _chatScrollController.dispose();
@@ -542,14 +594,35 @@ class _RoomScreenState extends State<RoomScreen>
     try {
       final raw = await _rtdb.get(_participantsPath);
       if (!mounted || raw is! Map) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final deadIds = <String>[];
+
       setState(() {
         raw.forEach((key, value) {
+          final id = key.toString();
           if (value is Map) {
-            _participants[key.toString()] =
-                _Participant.fromMap(key.toString(), value);
+            if (id != widget.peerId &&
+                PresenceUtils.isStale(value, nowMs: now)) {
+              deadIds.add(id);
+              _participants.remove(id);
+            } else {
+              _participants[id] = _Participant.fromMap(id, value);
+            }
           }
         });
       });
+
+      if (deadIds.isNotEmpty) {
+        unawaited(
+          PresenceUtils.pruneStale(
+            rtdb: _rtdb,
+            roomCode: widget.roomCode,
+            rawParticipants: raw,
+            ignorePeerId: widget.peerId,
+          ),
+        );
+      }
+
       _syncVoiceConnection();
     } catch (_) {}
   }
@@ -577,12 +650,15 @@ class _RoomScreenState extends State<RoomScreen>
 
     if (event.isPut) {
       if (path == '/') {
+        final now = DateTime.now().millisecondsSinceEpoch;
         _participants.clear();
         if (data is Map) {
           data.forEach((key, value) {
-            if (value is Map) {
-              _participants[key.toString()] =
-                  _Participant.fromMap(key.toString(), value);
+            final id = key.toString();
+            if (value is Map &&
+                (id == widget.peerId ||
+                    !PresenceUtils.isStale(value, nowMs: now))) {
+              _participants[id] = _Participant.fromMap(id, value);
             }
           });
         }
@@ -598,8 +674,12 @@ class _RoomScreenState extends State<RoomScreen>
         if (data == null) {
           _participants.remove(targetPeerId);
         } else if (data is Map) {
-          _participants[targetPeerId] =
-              _Participant.fromMap(targetPeerId, data);
+          if (targetPeerId != widget.peerId && PresenceUtils.isStale(data)) {
+            _participants.remove(targetPeerId);
+          } else {
+            _participants[targetPeerId] =
+                _Participant.fromMap(targetPeerId, data);
+          }
         }
       } else if (segments.length == 2) {
         final field = segments[1];
@@ -730,6 +810,7 @@ class _RoomScreenState extends State<RoomScreen>
   Future<void> _leaveRoom() async {
     if (_isLeaving) return;
     setState(() => _isLeaving = true);
+    _heartbeatTimer?.cancel();
 
     if (_isFullscreen) {
       await _exitFullscreenMode();
