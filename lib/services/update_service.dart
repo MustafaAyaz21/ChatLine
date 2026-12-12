@@ -183,38 +183,27 @@ class UpdateService {
   Future<void> _installWindowsSetupAndRestart(String setupPath) async {
     final exePath = Platform.resolvedExecutable;
     final tempDir = File(setupPath).parent.path;
-    final scriptPath = '$tempDir${Platform.pathSeparator}chatline_update.ps1';
-
-    final escapedSetup = setupPath.replaceAll("'", "''");
-    final escapedExe = exePath.replaceAll("'", "''");
-    final escapedScript = scriptPath.replaceAll("'", "''");
+    final scriptPath = '$tempDir${Platform.pathSeparator}chatline_update.bat';
+    final logPath = '$tempDir${Platform.pathSeparator}chatline_update.log';
 
     final script = '''
-\$ErrorActionPreference = 'SilentlyContinue'
-Wait-Process -Id $pid -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 400
-Start-Process -FilePath '$escapedSetup' -ArgumentList '/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS' -Wait
-Remove-Item -Path '$escapedSetup' -Force -ErrorAction SilentlyContinue
-Start-Process -FilePath '$escapedExe'
-Remove-Item -Path '$escapedScript' -Force -ErrorAction SilentlyContinue
+@echo off
+timeout /t 2 /nobreak >nul
+start /wait "" "$setupPath" /SP- /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /LOG="$logPath"
+del /f /q "$setupPath" >nul 2>&1
+if exist "$exePath" start "" "$exePath"
+(goto) 2>nul & del "%~f0"
 ''';
 
     await File(scriptPath).writeAsString(script, flush: true);
 
     await Process.start(
-      'powershell.exe',
-      [
-        '-NoProfile',
-        '-ExecutionPolicy',
-        'Bypass',
-        '-WindowStyle',
-        'Hidden',
-        '-File',
-        scriptPath,
-      ],
+      'cmd.exe',
+      ['/c', scriptPath],
       mode: ProcessStartMode.detached,
     );
 
+    await Future<void>.delayed(const Duration(milliseconds: 300));
     exit(0);
   }
 

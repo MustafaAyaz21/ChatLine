@@ -431,6 +431,9 @@ class _RoomScreenState extends State<RoomScreen>
     await _ensureMicrophonePermission();
     if (!mounted || _isLeaving) return;
 
+    if (_micPermissionGranted) {
+      unawaited(_voiceService.ensureLocalAudioReady());
+    }
     _syncVoiceConnection();
 
     await BackgroundService.startCallService(widget.roomCode);

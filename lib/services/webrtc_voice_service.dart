@@ -314,6 +314,14 @@ class WebRtcVoiceService {
     }
   }
 
+  /// Yerel mikrofonu önceden hazırlar (karşı taraf odaya katılmadan önce).
+  Future<void> ensureLocalAudioReady() async {
+    if (_disposed) return;
+    try {
+      await _initLocalAudio();
+    } catch (_) {}
+  }
+
   /// Yerel mikrofonu tüm aktif eşler için açar veya kapatır.
   Future<void> setMicEnabled(bool enabled) async {
     _micEnabled = enabled;
@@ -1047,7 +1055,7 @@ class WebRtcVoiceService {
   Future<void> _pollSpeakingLevels() async {
     if (_disposed || _sessions.isEmpty) return;
 
-    const threshold = 0.035;
+    const threshold = 0.015;
     final nextSpeaking = <String>{};
 
     for (final session in List<_PeerSession>.from(_sessions.values)) {
