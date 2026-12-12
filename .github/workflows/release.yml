@@ -1,9 +1,6 @@
 name: Build & Release ChatLine
 
 on:
-  push:
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:

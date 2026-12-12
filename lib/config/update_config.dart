@@ -6,7 +6,7 @@ class UpdateConfig {
   static const String repoName = 'ChatLine';
 
   static const String androidAssetName = 'ChatLine.apk';
-  static const String windowsAssetName = 'ChatLine-Windows.zip';
+  static const String windowsAssetName = 'ChatLine-Setup.exe';
 
   static const String latestReleaseApiUrl =
       'https://api.github.com/repos/$repoOwner/$repoName/releases/latest';

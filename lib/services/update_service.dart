@@ -171,32 +171,30 @@ class UpdateService {
     }
 
     if (Platform.isWindows) {
-      await _installWindowsZipAndRestart(targetPath);
+      await _installWindowsSetupAndRestart(targetPath);
       return;
     }
 
     throw const UpdateException('Bu platformda otomatik kurulum desteklenmiyor.');
   }
 
-  /// Windows'ta çalışan uygulamanın kapanmasını bekleyip ZIP'i açar ve yeniden başlatır.
-  Future<void> _installWindowsZipAndRestart(String zipPath) async {
+  /// Windows'ta `ChatLine-Setup.exe` kurucusunu sessiz modda başlatıp uygulamayı kapatır.
+  /// Kurulum tamamlanınca yeni sürümü otomatik yeniden başlatır.
+  Future<void> _installWindowsSetupAndRestart(String setupPath) async {
     final exePath = Platform.resolvedExecutable;
-    final appDir = File(exePath).parent.path;
-    final currentPid = pid;
-    final tempDir = File(zipPath).parent.path;
+    final tempDir = File(setupPath).parent.path;
     final scriptPath = '$tempDir${Platform.pathSeparator}chatline_update.ps1';
 
-    final escapedZip = zipPath.replaceAll("'", "''");
-    final escapedAppDir = appDir.replaceAll("'", "''");
+    final escapedSetup = setupPath.replaceAll("'", "''");
     final escapedExe = exePath.replaceAll("'", "''");
     final escapedScript = scriptPath.replaceAll("'", "''");
 
     final script = '''
-\$ErrorActionPreference = 'Stop'
-Wait-Process -Id $currentPid -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 600
-Expand-Archive -Path '$escapedZip' -DestinationPath '$escapedAppDir' -Force
-Remove-Item -Path '$escapedZip' -Force -ErrorAction SilentlyContinue
+\$ErrorActionPreference = 'SilentlyContinue'
+Wait-Process -Id $pid -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 400
+Start-Process -FilePath '$escapedSetup' -ArgumentList '/VERYSILENT /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS' -Wait
+Remove-Item -Path '$escapedSetup' -Force -ErrorAction SilentlyContinue
 Start-Process -FilePath '$escapedExe'
 Remove-Item -Path '$escapedScript' -Force -ErrorAction SilentlyContinue
 ''';
