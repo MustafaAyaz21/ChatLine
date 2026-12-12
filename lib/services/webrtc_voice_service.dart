@@ -142,9 +142,16 @@ class WebRtcVoiceService {
   MediaStream? _localScreenStream;
 
   bool _micEnabled = true;
+  bool _deafened = false;
+  bool _noiseSuppression = true;
+  bool _echoCancellation = true;
   bool _camEnabled = false;
   bool _isScreenSharing = false;
   StreamQualityMode _qualityMode = StreamQualityMode.standard;
+  int _cameraHeight = 720;
+  int _cameraFps = 30;
+  int _screenHeight = 720;
+  int _screenFps = 30;
   String? _selectedMicDeviceId;
   String? _selectedCameraDeviceId;
   String? _selectedAudioOutputDeviceId;
@@ -158,6 +165,9 @@ class WebRtcVoiceService {
   VoiceConnectionState _aggregateState = VoiceConnectionState.idle;
   VoiceConnectionState get state => _aggregateState;
   bool get micEnabled => _micEnabled;
+  bool get deafened => _deafened;
+  bool get noiseSuppression => _noiseSuppression;
+  bool get echoCancellation => _echoCancellation;
   bool get camEnabled => _camEnabled;
   bool get isScreenSharing => _isScreenSharing;
   StreamQualityMode get qualityMode => _qualityMode;
@@ -335,6 +345,20 @@ class WebRtcVoiceService {
     }
   }
 
+  /// Gelen tüm sesleri susturur/açar (Discord tarzı Sağırlaştır / Deafen).
+  Future<void> setDeafened(bool deafened) async {
+    _deafened = deafened;
+    for (final entry in _sessions.entries) {
+      final track = entry.value.remoteAudioTrack;
+      if (track != null) {
+        final vol = deafened ? 0.0 : (_peerVolumes[entry.key] ?? 1.0);
+        try {
+          await Helper.setVolume(vol, track);
+        } catch (_) {}
+      }
+    }
+  }
+
   /// Belirli bir katılımcının yerel duyma ses seviyesini döndürür (`0.0` – `5.0`).
   double getPeerVolume(String remotePeerId) =>
       _peerVolumes[remotePeerId] ?? 1.0;
@@ -345,7 +369,7 @@ class WebRtcVoiceService {
     _peerVolumes[remotePeerId] = clamped;
 
     final track = _sessions[remotePeerId]?.remoteAudioTrack;
-    if (track != null) {
+    if (track != null && !_deafened) {
       try {
         await Helper.setVolume(clamped, track);
       } catch (_) {}
@@ -479,6 +503,71 @@ class WebRtcVoiceService {
     }
   }
 
+  /// Gürültü bastırma / yankı engelleme ayarlarını canlı olarak değiştirir.
+  Future<bool> setAudioProcessing({
+    bool? noiseSuppression,
+    bool? echoCancellation,
+  }) async {
+    if (_disposed) return false;
+    if (noiseSuppression != null) _noiseSuppression = noiseSuppression;
+    if (echoCancellation != null) _echoCancellation = echoCancellation;
+
+    if (_localAudioTrack == null) return true;
+
+    try {
+      final constraints = <String, dynamic>{
+        'audio': {
+          'echoCancellation': _echoCancellation,
+          'noiseSuppression': _noiseSuppression,
+          'autoGainControl': false,
+          'channelCount': 1,
+          if (_selectedMicDeviceId != null && _selectedMicDeviceId!.isNotEmpty)
+            'deviceId': {'exact': _selectedMicDeviceId},
+        },
+        'video': false,
+      };
+
+      final newStream = await navigator.mediaDevices.getUserMedia(constraints);
+      final newTracks = newStream.getAudioTracks();
+      if (newTracks.isEmpty) {
+        await _disposeStream(newStream);
+        return false;
+      }
+
+      final newTrack = newTracks.first;
+      newTrack.enabled = _micEnabled;
+
+      for (final session in _sessions.values) {
+        final sender = session.audioSender;
+        if (sender != null) {
+          try {
+            await sender.replaceTrack(newTrack);
+          } catch (_) {}
+        }
+      }
+
+      final oldTrack = _localAudioTrack;
+      final oldStream = _localAudioStream;
+      _localAudioTrack = newTrack;
+      _localAudioStream = newStream;
+
+      if (oldTrack != null) {
+        try {
+          await oldTrack.stop();
+        } catch (_) {}
+      }
+      if (oldStream != null) {
+        try {
+          await oldStream.dispose();
+        } catch (_) {}
+      }
+      return true;
+    } catch (e) {
+      onError?.call('Ses filtresi uygulanamadı: $e');
+      return false;
+    }
+  }
+
   /// Seçili mikrofon cihazını değiştirir; aktif görüşmeyi kesmeden sesi aktarır.
   Future<bool> setAudioInputDevice(String deviceId) async {
     if (_disposed) return false;
@@ -488,9 +577,9 @@ class WebRtcVoiceService {
       final newStream = await navigator.mediaDevices.getUserMedia({
         'audio': {
           'deviceId': {'exact': deviceId},
-          'echoCancellation': true,
-          'noiseSuppression': true,
-          'autoGainControl': true,
+          'echoCancellation': _echoCancellation,
+          'noiseSuppression': _noiseSuppression,
+          'autoGainControl': false,
           'channelCount': 1,
         },
         'video': false,
@@ -585,6 +674,15 @@ class WebRtcVoiceService {
     } catch (_) {}
   }
 
+  int _bitrateForResolution(int height, int fps, {required bool isScreen}) {
+    final base = switch (height) {
+      480 => isScreen ? 700000 : 500000,
+      1080 => isScreen ? 4500000 : 2800000,
+      _ => isScreen ? 2000000 : 1200000,
+    };
+    return fps >= 60 ? (base * 1.35).round() : base;
+  }
+
   Future<void> _applyVideoSenderLimit(
     RTCRtpSender sender, {
     required bool isScreen,
@@ -596,44 +694,40 @@ class WebRtcVoiceService {
       final encodings = params.encodings;
       if (encodings == null || encodings.isEmpty) return;
 
+      final h = isScreen ? _screenHeight : _cameraHeight;
+      final fps = isScreen ? _screenFps : _cameraFps;
+      final bitrate = _bitrateForResolution(h, fps, isScreen: isScreen);
+
       for (final encoding in encodings) {
-        switch (_qualityMode) {
-          case StreamQualityMode.low:
-            encoding.maxBitrate = 350000;
-            encoding.maxFramerate = 15;
-            encoding.scaleResolutionDownBy = isScreen ? 2.0 : 1.0;
-            break;
-          case StreamQualityMode.standard:
-            encoding.maxBitrate = isScreen ? 1800000 : 1200000;
-            encoding.maxFramerate = 30;
-            encoding.scaleResolutionDownBy = 1.0;
-            break;
-          case StreamQualityMode.high:
-            encoding.maxBitrate = isScreen ? 4500000 : 2500000;
-            encoding.maxFramerate = isScreen ? 60 : 30;
-            encoding.scaleResolutionDownBy = 1.0;
-            break;
-        }
+        encoding.maxBitrate = bitrate;
+        encoding.maxFramerate = fps;
+        encoding.scaleResolutionDownBy =
+            (isScreen && h <= 480) ? 2.0 : 1.0;
       }
       await sender.setParameters(params);
     } catch (_) {}
   }
 
-  /// Yerel kamerayı açar ve tüm aktif eşlere gönderir.
-  Future<bool> startCamera() async {
+  /// Yerel kamerayı seçilen çözünürlük ve FPS ile açıp tüm aktif eşlere gönderir.
+  Future<bool> startCamera({
+    int height = 720,
+    int fps = 30,
+  }) async {
     if (_disposed || _camEnabled) return _camEnabled;
 
-    try {
-      final (idealW, idealH, idealFps) = switch (_qualityMode) {
-        StreamQualityMode.low => (640, 480, 15),
-        StreamQualityMode.standard => (1280, 720, 30),
-        StreamQualityMode.high => (1920, 1080, 30),
-      };
+    _cameraHeight = height;
+    _cameraFps = fps;
+    final idealW = switch (height) {
+      480 => 640,
+      1080 => 1920,
+      _ => 1280,
+    };
 
+    try {
       final videoConstraints = <String, dynamic>{
         'width': <String, dynamic>{'ideal': idealW},
-        'height': <String, dynamic>{'ideal': idealH},
-        'frameRate': <String, dynamic>{'ideal': idealFps, 'max': 60},
+        'height': <String, dynamic>{'ideal': height},
+        'frameRate': <String, dynamic>{'ideal': fps, 'max': 60},
         if (_selectedCameraDeviceId != null &&
             _selectedCameraDeviceId!.isNotEmpty)
           'deviceId': {'exact': _selectedCameraDeviceId}
@@ -730,12 +824,17 @@ class WebRtcVoiceService {
     );
   }
 
-  /// Ekran paylaşımını başlatır ve tüm aktif eşlere gönderir.
+  /// Ekran paylaşımını seçilen çözünürlük ve FPS ile başlatır.
   Future<bool> startScreenShare({
     DesktopCapturerSource? source,
     bool includeSystemAudio = true,
+    int height = 720,
+    int fps = 30,
   }) async {
     if (_disposed || _isScreenSharing) return _isScreenSharing;
+
+    _screenHeight = height;
+    _screenFps = fps;
 
     if (Platform.isAndroid) {
       onError?.call(
@@ -752,7 +851,7 @@ class WebRtcVoiceService {
           'video': selectedId != null
               ? <String, dynamic>{
                   'deviceId': <String, dynamic>{'exact': selectedId},
-                  'mandatory': <String, dynamic>{'frameRate': 30},
+                  'mandatory': <String, dynamic>{'frameRate': fps},
                 }
               : true,
           'audio': includeSystemAudio,
@@ -868,19 +967,37 @@ class WebRtcVoiceService {
       return;
     }
 
-    final audioConstraints = <String, dynamic>{
-      'echoCancellation': true,
-      'noiseSuppression': true,
-      'autoGainControl': true,
+    final baseAudio = <String, dynamic>{
+      'echoCancellation': _echoCancellation,
+      'noiseSuppression': _noiseSuppression,
+      'autoGainControl': false,
       'channelCount': 1,
-      if (_selectedMicDeviceId != null && _selectedMicDeviceId!.isNotEmpty)
-        'deviceId': {'exact': _selectedMicDeviceId},
     };
 
-    final stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
-      'audio': audioConstraints,
-      'video': false,
-    });
+    MediaStream stream;
+    if (_selectedMicDeviceId != null && _selectedMicDeviceId!.isNotEmpty) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+          'audio': {
+            ...baseAudio,
+            'deviceId': {'exact': _selectedMicDeviceId},
+          },
+          'video': false,
+        });
+      } catch (_) {
+        // Seçili cihaz bağlantısı kesildiyse varsayılan mikrofona düş.
+        _selectedMicDeviceId = null;
+        stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+          'audio': baseAudio,
+          'video': false,
+        });
+      }
+    } else {
+      stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
+        'audio': baseAudio,
+        'video': false,
+      });
+    }
     _localAudioStream = stream;
 
     final audioTracks = stream.getAudioTracks();
@@ -931,7 +1048,7 @@ class WebRtcVoiceService {
 
       if (event.track.kind == 'audio') {
         session.remoteAudioTrack = event.track;
-        final vol = _peerVolumes[session.remotePeerId] ?? 1.0;
+        final vol = _deafened ? 0.0 : (_peerVolumes[session.remotePeerId] ?? 1.0);
         unawaited(
           Helper.setVolume(vol, event.track).catchError((_) {}),
         );

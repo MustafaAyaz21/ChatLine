@@ -14,6 +14,7 @@ import '../services/background_service.dart';
 import '../services/chat_service.dart';
 import '../services/firebase_rtdb_service.dart';
 import '../services/history_service.dart';
+import '../services/music_bot_service.dart';
 import '../services/presence_utils.dart';
 import '../services/profile_service.dart';
 import '../services/update_service.dart';
@@ -25,9 +26,9 @@ import '../widgets/watch_party_panel.dart';
 
 enum _CameraLayout { corner, side, mini }
 
-enum _OpenDrawer { none, chat, history, settings }
+enum _CameraCrop { left, center, right }
 
-enum _StreamQuality { low, standard, high }
+enum _OpenDrawer { none, chat, music, history, settings }
 
 class _Participant {
   final String peerId;
@@ -99,6 +100,16 @@ class RoomScreen extends StatefulWidget {
 class _RoomScreenState extends State<RoomScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   static const String _prefCamLayoutKey = 'chatline_camera_layout';
+  static const String _prefCamScaleKey = 'chatline_camera_scale';
+  static const String _prefCamCropKey = 'chatline_camera_crop';
+  static const String _prefMicDeviceKey = 'chatline_mic_device_id';
+  static const String _prefCamDeviceKey = 'chatline_cam_device_id';
+  static const String _prefOutDeviceKey = 'chatline_audio_output_id';
+  static const String _prefPttEnabledKey = 'chatline_ptt_enabled';
+  static const String _prefPttKeyIdKey = 'chatline_ptt_key_id';
+  static const String _prefPttKeyLabelKey = 'chatline_ptt_key_label';
+  static const String _prefNoiseKey = 'chatline_noise_suppression';
+  static const String _prefEchoKey = 'chatline_echo_cancellation';
 
   final _rtdb = FirebaseRtdbService();
   final Map<String, _Participant> _participants = {};
@@ -106,9 +117,12 @@ class _RoomScreenState extends State<RoomScreen>
   late final WebRtcVoiceService _voiceService;
   late final WatchPartyService _watchPartyService;
   late final ChatService _chatService;
+  late final MusicBotService _musicBotService;
   final _watchPartyKey = GlobalKey<WatchPartyPanelState>();
   final _chatInputController = TextEditingController();
   final _chatScrollController = ScrollController();
+  final _musicUrlController = TextEditingController();
+  final _musicTitleController = TextEditingController();
   final _updateService = UpdateService();
 
   final _localCameraRenderer = RTCVideoRenderer();
@@ -125,14 +139,21 @@ class _RoomScreenState extends State<RoomScreen>
   int _heartbeatTick = 0;
   bool _controlsVisible = true;
   bool _isFullscreen = false;
+  bool _isMiniPopout = false;
+  double _camScale = 1.0;
   Offset? _camDragOffset;
 
   _CameraLayout _cameraLayout = _CameraLayout.corner;
+  _CameraCrop _cameraCrop = _CameraCrop.center;
   _OpenDrawer _openDrawer = _OpenDrawer.none;
-  _StreamQuality _quality = _StreamQuality.standard;
+  String? _focusedCameraPeerId;
 
   List<ChatMessage> _messages = const [];
   List<HistoryEntry> _history = const [];
+  MusicBotState _musicState = MusicBotState.empty;
+  Duration _musicPosition = Duration.zero;
+  Duration _musicDuration = Duration.zero;
+  double _musicLocalVolume = 0.45;
 
   bool _isLeaving = false;
   bool _micPermissionGranted = true;
@@ -158,6 +179,13 @@ class _RoomScreenState extends State<RoomScreen>
   WatchPartyState? _remoteWatchPartyState;
 
   bool _micEnabled = true;
+  bool _deafened = false;
+  bool _noiseSuppression = true;
+  bool _echoCancellation = true;
+  bool _pttEnabled = false;
+  bool _isBindingPttKey = false;
+  int _pttKeyId = LogicalKeyboardKey.keyV.keyId;
+  String _pttKeyLabel = 'V';
   bool _camEnabled = false;
   bool _screenShareEnabled = false;
   bool _watchPartyEnabled = false;
@@ -174,6 +202,7 @@ class _RoomScreenState extends State<RoomScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    HardwareKeyboard.instance.addHandler(_handleHardwareKey);
 
     _pulseController = AnimationController(
       vsync: this,
@@ -302,6 +331,30 @@ class _RoomScreenState extends State<RoomScreen>
       },
     )..startListening();
 
+    _musicBotService = MusicBotService(
+      roomCode: widget.roomCode,
+      localPeerId: widget.peerId,
+      localUserName: widget.userName,
+      rtdb: _rtdb,
+      onStateChanged: (state) {
+        if (!mounted) return;
+        setState(() => _musicState = state);
+      },
+      onProgressChanged: (pos, dur) {
+        if (!mounted) return;
+        setState(() {
+          _musicPosition = pos;
+          _musicDuration = dur;
+        });
+      },
+    );
+    unawaited(() async {
+      await _musicBotService.initialize();
+      if (mounted) {
+        setState(() => _musicLocalVolume = _musicBotService.localVolume);
+      }
+    }());
+
     unawaited(_loadLocalPreferences());
     unawaited(_initRenderers());
     unawaited(_initUpdateChecker());
@@ -360,6 +413,34 @@ class _RoomScreenState extends State<RoomScreen>
   Future<void> _loadLocalPreferences() async {
     final prefs = await SharedPreferences.getInstance();
     final savedLayout = prefs.getString(_prefCamLayoutKey);
+    final savedScale = prefs.getDouble(_prefCamScaleKey) ?? 1.0;
+    final savedCrop = prefs.getString(_prefCamCropKey);
+    final savedMicId = prefs.getString(_prefMicDeviceKey);
+    final savedCamId = prefs.getString(_prefCamDeviceKey);
+    final savedOutId = prefs.getString(_prefOutDeviceKey);
+    final savedPttEnabled = prefs.getBool(_prefPttEnabledKey) ?? false;
+    final savedPttKeyId = prefs.getInt(_prefPttKeyIdKey);
+    final savedPttKeyLabel = prefs.getString(_prefPttKeyLabelKey);
+    final savedNoise = prefs.getBool(_prefNoiseKey) ?? true;
+    final savedEcho = prefs.getBool(_prefEchoKey) ?? true;
+
+    unawaited(
+      _voiceService.setAudioProcessing(
+        noiseSuppression: savedNoise,
+        echoCancellation: savedEcho,
+      ),
+    );
+
+    if (savedMicId != null && savedMicId.isNotEmpty) {
+      unawaited(_voiceService.setAudioInputDevice(savedMicId));
+    }
+    if (savedCamId != null && savedCamId.isNotEmpty) {
+      unawaited(_voiceService.setVideoInputDevice(savedCamId));
+    }
+    if (savedOutId != null && savedOutId.isNotEmpty) {
+      unawaited(_voiceService.setAudioOutputDevice(savedOutId));
+    }
+
     final entries = await HistoryService.load();
     await HistoryService.add(
       title: widget.roomTitle,
@@ -369,6 +450,23 @@ class _RoomScreenState extends State<RoomScreen>
 
     if (!mounted) return;
     setState(() {
+      _selectedAudioInputId = savedMicId;
+      _selectedVideoInputId = savedCamId;
+      _selectedAudioOutputId = savedOutId;
+      _pttEnabled = savedPttEnabled;
+      _noiseSuppression = savedNoise;
+      _echoCancellation = savedEcho;
+      if (savedPttKeyId != null) _pttKeyId = savedPttKeyId;
+      if (savedPttKeyLabel != null && savedPttKeyLabel.isNotEmpty) {
+        _pttKeyLabel = savedPttKeyLabel;
+      }
+      if (_pttEnabled) _micEnabled = false;
+      _camScale = savedScale.clamp(0.75, 2.5);
+      _cameraCrop = switch (savedCrop) {
+        'left' => _CameraCrop.left,
+        'right' => _CameraCrop.right,
+        _ => _CameraCrop.center,
+      };
       _history = updatedEntries.isNotEmpty ? updatedEntries : entries;
       if (savedLayout == 'side') {
         _cameraLayout = _CameraLayout.side;
@@ -378,6 +476,113 @@ class _RoomScreenState extends State<RoomScreen>
         _cameraLayout = _CameraLayout.corner;
       }
     });
+  }
+
+  Future<void> _saveCameraCrop(_CameraCrop crop) async {
+    setState(() => _cameraCrop = crop);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefCamCropKey, crop.name);
+    final label = switch (crop) {
+      _CameraCrop.left => 'Kamera odağı: Sol',
+      _CameraCrop.center => 'Kamera odağı: Orta',
+      _CameraCrop.right => 'Kamera odağı: Sağ',
+    };
+    _showToast(label);
+  }
+
+  /// 16:9 kameradan seçilen bölgeyi (Sol / Orta / Sağ) odaklayarak gösterir.
+  Widget _buildCroppedCameraView(
+    RTCVideoRenderer renderer, {
+    required bool mirror,
+  }) {
+    final alignment = switch (_cameraCrop) {
+      _CameraCrop.left => Alignment.centerLeft,
+      _CameraCrop.center => Alignment.center,
+      _CameraCrop.right => Alignment.centerRight,
+    };
+    final scale = _cameraCrop == _CameraCrop.center ? 1.0 : 1.55;
+
+    return ClipRect(
+      child: Transform.scale(
+        scale: scale,
+        alignment: alignment,
+        child: RTCVideoView(
+          renderer,
+          mirror: mirror,
+          objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFocusedCameraStage() {
+    final targetId = _focusedCameraPeerId!;
+    final isLocal = targetId == widget.peerId;
+    final renderer =
+        isLocal ? _localCameraRenderer : _remoteCameraRenderers[targetId];
+
+    if (!_renderersReady || renderer == null || renderer.srcObject == null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _focusedCameraPeerId == targetId) {
+          setState(() => _focusedCameraPeerId = null);
+        }
+      });
+      return const SizedBox.shrink();
+    }
+
+    final displayName = isLocal
+        ? '${widget.userName} (Sen)'
+        : (_participants[targetId]?.name ?? 'Misafir');
+
+    return Container(
+      color: Colors.black,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          GestureDetector(
+            onTap: () => setState(() => _focusedCameraPeerId = null),
+            child: _buildCroppedCameraView(renderer, mirror: isLocal),
+          ),
+          Positioned(
+            left: 16,
+            bottom: 78,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: ChatLineColors.bgDarkest.withValues(alpha: 0.82),
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: ChatLineColors.border),
+                  ),
+                  child: Text(
+                    displayName,
+                    style: const TextStyle(
+                      color: ChatLineColors.textPrimary,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                ActionChip(
+                  avatar: const Icon(Icons.close_fullscreen_rounded, size: 15),
+                  label: const Text(
+                    'Küçült',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  onPressed: () => setState(() => _focusedCameraPeerId = null),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _saveCameraLayout(_CameraLayout layout) async {
@@ -551,16 +756,20 @@ class _RoomScreenState extends State<RoomScreen>
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_handleHardwareKey);
     WidgetsBinding.instance.removeObserver(this);
     _autoHideTimer?.cancel();
     _heartbeatTimer?.cancel();
     _pulseController.dispose();
     _chatInputController.dispose();
     _chatScrollController.dispose();
+    _musicUrlController.dispose();
+    _musicTitleController.dispose();
     unawaited(_sseSubscription?.cancel());
     unawaited(_versionSub?.cancel());
     unawaited(_watchPartyService.dispose());
     unawaited(_chatService.dispose());
+    unawaited(_musicBotService.dispose());
     _updateService.dispose();
     _localCameraRenderer.srcObject = null;
     _localScreenRenderer.srcObject = null;
@@ -575,6 +784,9 @@ class _RoomScreenState extends State<RoomScreen>
     unawaited(_remoteScreenRenderer.dispose());
     if (_isFullscreen) {
       unawaited(_exitFullscreenMode());
+    }
+    if (_isMiniPopout && Platform.isWindows) {
+      unawaited(_setMiniPopoutMode(false));
     }
     if (!_isLeaving) {
       unawaited(_cleanupAndDispose());
@@ -832,6 +1044,107 @@ class _RoomScreenState extends State<RoomScreen>
     Navigator.of(context).pop();
   }
 
+  bool _handleHardwareKey(KeyEvent event) {
+    if (!mounted) return false;
+
+    // Ayarlar'dan Bas-Konuş tuşu atanırken basılan ilk tuşu kaydet.
+    if (_isBindingPttKey && event is KeyDownEvent) {
+      final key = event.logicalKey;
+      final label = key.keyLabel.isNotEmpty ? key.keyLabel.toUpperCase() : key.debugName ?? 'TUŞ';
+      setState(() {
+        _pttKeyId = key.keyId;
+        _pttKeyLabel = label;
+        _isBindingPttKey = false;
+      });
+      unawaited(() async {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setInt(_prefPttKeyIdKey, key.keyId);
+        await prefs.setString(_prefPttKeyLabelKey, label);
+      }());
+      _showToast('Bas-Konuş tuşu atandı: $label');
+      return true;
+    }
+
+    // Kısayollar: Ctrl+D (Sağırlaştır), Ctrl+M (Mikrofon)
+    if (event is KeyDownEvent && HardwareKeyboard.instance.isControlPressed) {
+      if (event.logicalKey == LogicalKeyboardKey.keyD) {
+        unawaited(_toggleDeafen());
+        return true;
+      }
+      if (event.logicalKey == LogicalKeyboardKey.keyM && !_pttEnabled) {
+        unawaited(_toggleMicrophone());
+        return true;
+      }
+    }
+
+    // Bas-Konuş (PTT) tuşunu basılı tutma / bırakma
+    if (_pttEnabled && !_deafened && event.logicalKey.keyId == _pttKeyId) {
+      if (event is KeyDownEvent && !_micEnabled) {
+        setState(() => _micEnabled = true);
+        unawaited(_voiceService.setMicEnabled(true));
+        return true;
+      } else if (event is KeyUpEvent && _micEnabled) {
+        setState(() => _micEnabled = false);
+        unawaited(_voiceService.setMicEnabled(false));
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  Future<void> _setPttEnabled(bool enabled) async {
+    setState(() {
+      _pttEnabled = enabled;
+      _isBindingPttKey = false;
+      _micEnabled = !enabled && !_deafened;
+    });
+    await _voiceService.setMicEnabled(_micEnabled);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_prefPttEnabledKey, enabled);
+    _showToast(
+      enabled
+          ? 'Bas-Konuş aktif (Tuş: $_pttKeyLabel)'
+          : 'Sürekli açık mikrofon aktif',
+    );
+  }
+
+  Future<void> _setNoiseSuppression(bool enabled) async {
+    setState(() => _noiseSuppression = enabled);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_prefNoiseKey, enabled);
+    await _voiceService.setAudioProcessing(noiseSuppression: enabled);
+    _showToast(
+      enabled ? 'Gürültü engelleme açıldı' : 'Gürültü engelleme kapatıldı',
+    );
+  }
+
+  Future<void> _setEchoCancellation(bool enabled) async {
+    setState(() => _echoCancellation = enabled);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_prefEchoKey, enabled);
+    await _voiceService.setAudioProcessing(echoCancellation: enabled);
+    _showToast(
+      enabled ? 'Yankı engelleme açıldı' : 'Yankı engelleme kapatıldı',
+    );
+  }
+
+  Future<void> _toggleDeafen() async {
+    final next = !_deafened;
+    setState(() {
+      _deafened = next;
+      if (next) _micEnabled = false;
+    });
+    await _voiceService.setDeafened(next);
+    if (next) {
+      await _voiceService.setMicEnabled(false);
+    } else if (!_pttEnabled) {
+      setState(() => _micEnabled = true);
+      await _voiceService.setMicEnabled(true);
+    }
+    _showToast(next ? 'Hoparlör kapatıldı (Ctrl+D)' : 'Hoparlör açıldı');
+  }
+
   Future<void> _toggleMicrophone() async {
     if (!_micPermissionGranted) {
       await _ensureMicrophonePermission();
@@ -860,24 +1173,150 @@ class _RoomScreenState extends State<RoomScreen>
       }
     }
 
-    await _voiceService.startCamera();
+    if (!mounted) return;
+    final selection = await _showCameraQualityDialog();
+    if (selection == null || !mounted) return;
+
+    await _voiceService.startCamera(
+      height: selection.$1,
+      fps: selection.$2,
+    );
   }
 
-  Future<void> _setQuality(_StreamQuality next) async {
-    setState(() => _quality = next);
-    final mode = switch (next) {
-      _StreamQuality.low => StreamQualityMode.low,
-      _StreamQuality.standard => StreamQualityMode.standard,
-      _StreamQuality.high => StreamQualityMode.high,
-    };
-    await _voiceService.setQualityMode(mode);
+  Future<(int, int)?> _showCameraQualityDialog() async {
+    var selectedHeight = 720;
+    var selectedFps = 30;
 
-    final label = switch (next) {
-      _StreamQuality.low => 'Tasarruf (480p · 15 FPS · ~350 kbps)',
-      _StreamQuality.standard => 'Standart (720p · 30 FPS · ~1.8 Mbps)',
-      _StreamQuality.high => 'Yüksek (1080p · 60 FPS · ~4.5 Mbps)',
-    };
-    _showToast(label);
+    return showDialog<(int, int)>(
+      context: context,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            return AlertDialog(
+              backgroundColor: ChatLineColors.surfaceCard,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(18),
+                side: const BorderSide(color: ChatLineColors.border),
+              ),
+              title: const Row(
+                children: [
+                  Icon(
+                    Icons.videocam_rounded,
+                    color: ChatLineColors.orange,
+                    size: 22,
+                  ),
+                  SizedBox(width: 10),
+                  Text(
+                    'Kamerayı Aç',
+                    style: TextStyle(
+                      color: ChatLineColors.textPrimary,
+                      fontSize: 18,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Kameranı açmadan önce yayın kalitesini seç:',
+                    style: TextStyle(
+                      color: ChatLineColors.textMuted,
+                      fontSize: 13,
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  const Text(
+                    'ÇÖZÜNÜRLÜK',
+                    style: TextStyle(
+                      color: ChatLineColors.textMuted,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.7,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      for (final res in const [480, 720, 1080])
+                        ChoiceChip(
+                          label: Text('${res}p'),
+                          selected: selectedHeight == res,
+                          selectedColor: ChatLineColors.orange,
+                          labelStyle: TextStyle(
+                            color: selectedHeight == res
+                                ? ChatLineColors.onOrange
+                                : ChatLineColors.textPrimary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                          onSelected: (_) =>
+                              setDialogState(() => selectedHeight = res),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 14),
+                  const Text(
+                    'KARE HIZI (FPS)',
+                    style: TextStyle(
+                      color: ChatLineColors.textMuted,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.7,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      for (final fps in const [15, 30])
+                        ChoiceChip(
+                          label: Text('$fps FPS'),
+                          selected: selectedFps == fps,
+                          selectedColor: ChatLineColors.orangeSoft,
+                          labelStyle: TextStyle(
+                            color: selectedFps == fps
+                                ? ChatLineColors.onOrange
+                                : ChatLineColors.textPrimary,
+                            fontWeight: FontWeight.w700,
+                          ),
+                          onSelected: (_) =>
+                              setDialogState(() => selectedFps = fps),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(dialogContext).pop(),
+                  child: const Text(
+                    'İptal',
+                    style: TextStyle(color: ChatLineColors.textMuted),
+                  ),
+                ),
+                ElevatedButton.icon(
+                  onPressed: () => Navigator.of(dialogContext)
+                      .pop((selectedHeight, selectedFps)),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: ChatLineColors.orange,
+                    foregroundColor: ChatLineColors.onOrange,
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                  icon: const Icon(Icons.videocam_rounded, size: 18),
+                  label: const Text('Kamerayı Aç'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
   }
 
   Future<void> _loadMediaDevices() async {
@@ -917,6 +1356,8 @@ class _RoomScreenState extends State<RoomScreen>
         await _voiceService.startScreenShare(
           source: selection.source,
           includeSystemAudio: selection.includeSystemAudio,
+          height: selection.height,
+          fps: selection.fps,
         );
       } catch (e) {
         _showToast('Ekranlar listelenemedi: $e', durationSeconds: 4);
@@ -1148,6 +1589,10 @@ class _RoomScreenState extends State<RoomScreen>
     required _Participant? screenOwner,
     required bool isWide,
   }) {
+    if (_focusedCameraPeerId != null) {
+      return _buildFocusedCameraStage();
+    }
+
     if (_watchPartyEnabled) {
       final controlsShown =
           _controlsVisible || _openDrawer != _OpenDrawer.none;
@@ -1313,10 +1758,38 @@ class _RoomScreenState extends State<RoomScreen>
     );
   }
 
+  Future<void> _setMiniPopoutMode(bool enabled) async {
+    setState(() => _isMiniPopout = enabled);
+    if (!Platform.isWindows) return;
+
+    try {
+      if (enabled) {
+        await windowManager.setFullScreen(false);
+        await windowManager.setAlwaysOnTop(true);
+        await windowManager.setMinimumSize(const Size(260, 180));
+        await windowManager.setSize(const Size(340, 220));
+        _showToast('Mini pencere aktif — diğer uygulamaların üstünde kalır.');
+      } else {
+        await windowManager.setAlwaysOnTop(false);
+        await windowManager.setMinimumSize(const Size(420, 640));
+        await windowManager.setSize(const Size(1100, 720));
+        await windowManager.center();
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _saveCamScale(double scale) async {
+    final clamped = scale.clamp(0.75, 2.5);
+    setState(() => _camScale = clamped);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setDouble(_prefCamScaleKey, clamped);
+  }
+
   Future<void> _showPeerVolumeDialog(_Participant participant) async {
     var volumePct = (_voiceService.getPeerVolume(participant.peerId) * 100)
         .round()
         .clamp(0, 500);
+    var scalePct = (_camScale * 100).round().clamp(75, 250);
 
     await showDialog<void>(
       context: context,
@@ -1423,6 +1896,63 @@ class _RoomScreenState extends State<RoomScreen>
                         ),
                     ],
                   ),
+                  const SizedBox(height: 16),
+                  const Divider(),
+                  const SizedBox(height: 12),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'Kamera Boyutu',
+                        style: TextStyle(
+                          color: ChatLineColors.textMuted,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      Text(
+                        '%$scalePct',
+                        style: const TextStyle(
+                          color: ChatLineColors.orangeSoft,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  ),
+                  Slider(
+                    min: 75,
+                    max: 250,
+                    divisions: 35,
+                    value: scalePct.toDouble(),
+                    activeColor: ChatLineColors.orangeSoft,
+                    inactiveColor: ChatLineColors.border,
+                    onChanged: (value) {
+                      final rounded = value.round();
+                      setDialogState(() => scalePct = rounded);
+                      unawaited(_saveCamScale(rounded / 100.0));
+                    },
+                  ),
+                  if (Platform.isWindows) ...[
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Navigator.of(dialogContext).pop();
+                        unawaited(_setMiniPopoutMode(!_isMiniPopout));
+                      },
+                      icon: Icon(
+                        _isMiniPopout
+                            ? Icons.open_in_full_rounded
+                            : Icons.picture_in_picture_alt_rounded,
+                        size: 17,
+                      ),
+                      label: Text(
+                        _isMiniPopout
+                            ? 'Normal Pencereye Dön'
+                            : 'Pencere Olarak Aç (Üstte Sabitle)',
+                      ),
+                    ),
+                  ],
                 ],
               ),
               actions: [
@@ -1465,7 +1995,11 @@ class _RoomScreenState extends State<RoomScreen>
 
     if (hasVideo) {
       return wrapContextMenu(
-        AnimatedContainer(
+        GestureDetector(
+          onTap: () => setState(() {
+            _focusedCameraPeerId = isLocal ? widget.peerId : peerId;
+          }),
+          child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         decoration: BoxDecoration(
           color: Colors.black,
@@ -1492,11 +2026,7 @@ class _RoomScreenState extends State<RoomScreen>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            RTCVideoView(
-              camRenderer,
-              mirror: isLocal,
-              objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-            ),
+            _buildCroppedCameraView(camRenderer, mirror: isLocal),
             Positioned(
               left: 12,
               bottom: 12,
@@ -1532,7 +2062,7 @@ class _RoomScreenState extends State<RoomScreen>
             ),
           ],
         ),
-      ));
+      )));
     }
 
     return wrapContextMenu(
@@ -1710,7 +2240,7 @@ class _RoomScreenState extends State<RoomScreen>
       );
     }
 
-    return Container(
+    final screenStage = Container(
       color: const Color(0xFF0D0A0F),
       child: Stack(
         fit: StackFit.expand,
@@ -1762,6 +2292,15 @@ class _RoomScreenState extends State<RoomScreen>
         ],
       ),
     );
+
+    if (showingRemote && screenOwner != null) {
+      return GestureDetector(
+        onSecondaryTap: () => unawaited(_showPeerVolumeDialog(screenOwner)),
+        onLongPress: () => unawaited(_showPeerVolumeDialog(screenOwner)),
+        child: screenStage,
+      );
+    }
+    return screenStage;
   }
 
   Widget _buildFloatingCameraGroup(
@@ -1770,15 +2309,19 @@ class _RoomScreenState extends State<RoomScreen>
   ) {
     final camWidgets = <Widget>[
       if (_hasLocalCamera)
-        _buildMiniCamTile(
-          name: 'Sen',
-          renderer: _localCameraRenderer,
-          mirror: true,
-          speaking: _speakingPeerIds.contains(widget.peerId),
+        GestureDetector(
+          onTap: () => setState(() => _focusedCameraPeerId = widget.peerId),
+          child: _buildMiniCamTile(
+            name: 'Sen',
+            renderer: _localCameraRenderer,
+            mirror: true,
+            speaking: _speakingPeerIds.contains(widget.peerId),
+          ),
         ),
       for (final p in remotes)
         if (_remoteCameraRenderers[p.peerId]?.srcObject != null)
           GestureDetector(
+            onTap: () => setState(() => _focusedCameraPeerId = p.peerId),
             onSecondaryTap: () => unawaited(_showPeerVolumeDialog(p)),
             onLongPress: () => unawaited(_showPeerVolumeDialog(p)),
             child: _buildMiniCamTile(
@@ -1814,21 +2357,24 @@ class _RoomScreenState extends State<RoomScreen>
           );
 
     final defaultLeft = switch (_cameraLayout) {
-      _CameraLayout.corner => (constraints.maxWidth - 250).clamp(12.0, 2000.0),
-      _CameraLayout.side => (constraints.maxWidth - 134).clamp(12.0, 2000.0),
-      _CameraLayout.mini => (constraints.maxWidth - 150).clamp(12.0, 2000.0),
+      _CameraLayout.corner =>
+        (constraints.maxWidth - (360 * _camScale)).clamp(12.0, 2000.0),
+      _CameraLayout.side =>
+        (constraints.maxWidth - (195 * _camScale)).clamp(12.0, 2000.0),
+      _CameraLayout.mini =>
+        (constraints.maxWidth - (185 * _camScale)).clamp(12.0, 2000.0),
     };
     final defaultTop = switch (_cameraLayout) {
       _CameraLayout.corner => 68.0,
-      _CameraLayout.side => (constraints.maxHeight / 2 - 90).clamp(70.0, 600.0),
-      _CameraLayout.mini => (constraints.maxHeight - 156).clamp(80.0, 800.0),
+      _CameraLayout.side => (constraints.maxHeight / 2 - 120).clamp(70.0, 600.0),
+      _CameraLayout.mini => (constraints.maxHeight - 175).clamp(80.0, 800.0),
     };
 
     final pos = _camDragOffset ?? Offset(defaultLeft, defaultTop);
 
     return Positioned(
-      left: pos.dx.clamp(8.0, (constraints.maxWidth - 80).clamp(8.0, 3000.0)),
-      top: pos.dy.clamp(8.0, (constraints.maxHeight - 80).clamp(8.0, 3000.0)),
+      left: pos.dx.clamp(4.0, (constraints.maxWidth - 60).clamp(4.0, 3000.0)),
+      top: pos.dy.clamp(4.0, (constraints.maxHeight - 60).clamp(4.0, 3000.0)),
       child: GestureDetector(
         onPanUpdate: (details) {
           setState(() {
@@ -1847,8 +2393,8 @@ class _RoomScreenState extends State<RoomScreen>
     required bool speaking,
   }) {
     final isMini = _cameraLayout == _CameraLayout.mini;
-    final width = isMini ? 62.0 : 116.0;
-    final height = isMini ? 62.0 : 78.0;
+    final width = (isMini ? 84.0 : 180.0) * _camScale;
+    final height = (isMini ? 84.0 : 120.0) * _camScale;
 
     return Container(
       width: width,
@@ -1876,11 +2422,7 @@ class _RoomScreenState extends State<RoomScreen>
       child: Stack(
         fit: StackFit.expand,
         children: [
-          RTCVideoView(
-            renderer,
-            mirror: mirror,
-            objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-          ),
+          _buildCroppedCameraView(renderer, mirror: mirror),
           if (!isMini)
             Positioned(
               left: 6,
@@ -1945,6 +2487,14 @@ class _RoomScreenState extends State<RoomScreen>
             label: '${_participants.length}/5',
             tooltip: 'Katılımcılar',
             onTap: null,
+          ),
+          const SizedBox(width: 6),
+          _TopPillButton(
+            icon: Icons.music_note_rounded,
+            label: showLabels ? 'Müzik' : null,
+            tooltip: 'Müzik Botu',
+            active: _openDrawer == _OpenDrawer.music || _musicState.isPlaying,
+            onTap: () => _toggleDrawer(_OpenDrawer.music),
           ),
           const SizedBox(width: 6),
           _TopPillButton(
@@ -2013,11 +2563,40 @@ class _RoomScreenState extends State<RoomScreen>
             _DockIconBtn(
               size: iconSize,
               icon: _micEnabled ? Icons.mic_rounded : Icons.mic_off_rounded,
-              tooltip: _micEnabled ? 'Mikrofonu kapat' : 'Mikrofonu aç',
+              tooltip: _pttEnabled
+                  ? 'Bas-Konuş ($_pttKeyLabel)'
+                  : (_micEnabled
+                      ? 'Mikrofonu kapat (Ctrl+M)'
+                      : 'Mikrofonu aç (Ctrl+M)'),
               selected: _micEnabled,
               glow: _speakingPeerIds.contains(widget.peerId),
               danger: !_micEnabled,
               onTap: () => unawaited(_toggleMicrophone()),
+            ),
+            const SizedBox(width: 5),
+            _DockIconBtn(
+              size: iconSize,
+              icon: _deafened
+                  ? Icons.headset_off_rounded
+                  : Icons.headset_rounded,
+              tooltip: _deafened
+                  ? 'Hoparlörü aç (Ctrl+D)'
+                  : 'Hoparlörü kapat (Ctrl+D)',
+              selected: !_deafened,
+              danger: _deafened,
+              onTap: () => unawaited(_toggleDeafen()),
+            ),
+            const SizedBox(width: 5),
+            _DockIconBtn(
+              size: iconSize,
+              icon: _noiseSuppression
+                  ? Icons.noise_aware_rounded
+                  : Icons.noise_control_off_rounded,
+              tooltip: _noiseSuppression
+                  ? 'Gürültü engelleme açık'
+                  : 'Gürültü engelleme kapalı',
+              selected: _noiseSuppression,
+              onTap: () => unawaited(_setNoiseSuppression(!_noiseSuppression)),
             ),
             const SizedBox(width: 5),
             _DockIconBtn(
@@ -2040,8 +2619,6 @@ class _RoomScreenState extends State<RoomScreen>
               selected: _screenShareEnabled,
               onTap: () => unawaited(_toggleScreenShare()),
             ),
-            const SizedBox(width: 6),
-            _buildQualityDropdown(compact),
             const SizedBox(width: 6),
             Material(
               color: ChatLineColors.orange,
@@ -2100,50 +2677,10 @@ class _RoomScreenState extends State<RoomScreen>
     );
   }
 
-  Widget _buildQualityDropdown(bool compact) {
-    return Container(
-      padding: EdgeInsets.symmetric(horizontal: compact ? 7 : 10),
-      height: compact ? 34 : 38,
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.06),
-        borderRadius: BorderRadius.circular(999),
-        border: Border.all(color: ChatLineColors.border),
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<_StreamQuality>(
-          value: _quality,
-          dropdownColor: ChatLineColors.surfaceCard,
-          iconEnabledColor: ChatLineColors.textMuted,
-          style: TextStyle(
-            color: ChatLineColors.textPrimary,
-            fontSize: compact ? 11 : 12,
-            fontWeight: FontWeight.w600,
-          ),
-          items: const [
-            DropdownMenuItem(
-              value: _StreamQuality.low,
-              child: Text('Tasarruf'),
-            ),
-            DropdownMenuItem(
-              value: _StreamQuality.standard,
-              child: Text('Standart'),
-            ),
-            DropdownMenuItem(
-              value: _StreamQuality.high,
-              child: Text('Yüksek'),
-            ),
-          ],
-          onChanged: (value) {
-            if (value != null) unawaited(_setQuality(value));
-          },
-        ),
-      ),
-    );
-  }
-
   Widget _buildActiveDrawer() {
     final title = switch (_openDrawer) {
       _OpenDrawer.chat => 'Sohbet',
+      _OpenDrawer.music => 'Müzik Botu',
       _OpenDrawer.history => 'Geçmiş',
       _OpenDrawer.settings => 'Ayarlar',
       _OpenDrawer.none => '',
@@ -2186,6 +2723,7 @@ class _RoomScreenState extends State<RoomScreen>
           Expanded(
             child: switch (_openDrawer) {
               _OpenDrawer.chat => _buildChatDrawerBody(),
+              _OpenDrawer.music => _buildMusicDrawerBody(),
               _OpenDrawer.history => _buildHistoryDrawerBody(),
               _OpenDrawer.settings => _buildSettingsDrawerBody(),
               _OpenDrawer.none => const SizedBox.shrink(),
@@ -2313,6 +2851,319 @@ class _RoomScreenState extends State<RoomScreen>
             ],
           ),
         ),
+      ],
+    );
+  }
+
+  String _formatMusicDuration(Duration d) {
+    final totalSec = d.inSeconds.clamp(0, 35999);
+    final m = (totalSec ~/ 60).toString().padLeft(2, '0');
+    final s = (totalSec % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  Future<void> _addMusicTrack() async {
+    final url = _musicUrlController.text.trim();
+    if (url.isEmpty) return;
+    final title = _musicTitleController.text.trim();
+    _musicUrlController.clear();
+    _musicTitleController.clear();
+    try {
+      await _musicBotService.addTrack(url: url, title: title);
+      _showToast('Parça sıraya eklendi');
+    } catch (_) {
+      _showToast('Parça eklenemedi');
+    }
+  }
+
+  Widget _buildMusicDrawerBody() {
+    final current = _musicState.currentTrack;
+    final maxMs = _musicDuration.inMilliseconds > 0
+        ? _musicDuration.inMilliseconds.toDouble()
+        : 1.0;
+    final valueMs =
+        _musicPosition.inMilliseconds.clamp(0, maxMs.round()).toDouble();
+
+    return ListView(
+      padding: const EdgeInsets.all(14),
+      children: [
+        // Şimdi Çalan kartı
+        Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: ChatLineColors.surfaceHover,
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(
+              color: _musicState.isPlaying
+                  ? ChatLineColors.orange.withValues(alpha: 0.6)
+                  : ChatLineColors.border,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: ChatLineColors.orange.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Icon(
+                      Icons.graphic_eq_rounded,
+                      color: ChatLineColors.orange,
+                      size: 20,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          current?.title ?? 'Şu an bir şey çalmıyor',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: ChatLineColors.textPrimary,
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        Text(
+                          current != null
+                              ? 'Ekleyen: ${current.addedBy}'
+                              : 'Aşağıdan ses veya radyo linki ekleyin',
+                          style: const TextStyle(
+                            color: ChatLineColors.textMuted,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (current != null) ...[
+                const SizedBox(height: 10),
+                Slider(
+                  min: 0,
+                  max: maxMs,
+                  value: valueMs,
+                  activeColor: ChatLineColors.orange,
+                  inactiveColor: ChatLineColors.border,
+                  onChanged: (v) {
+                    setState(
+                      () => _musicPosition = Duration(milliseconds: v.round()),
+                    );
+                  },
+                  onChangeEnd: (v) =>
+                      unawaited(_musicBotService.seek(v.round())),
+                ),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Text(
+                      _formatMusicDuration(_musicPosition),
+                      style: const TextStyle(
+                        color: ChatLineColors.textMuted,
+                        fontSize: 11,
+                      ),
+                    ),
+                    Text(
+                      _formatMusicDuration(_musicDuration),
+                      style: const TextStyle(
+                        color: ChatLineColors.textMuted,
+                        fontSize: 11,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    IconButton(
+                      onPressed: () => unawaited(_musicBotService.previous()),
+                      icon: const Icon(Icons.skip_previous_rounded),
+                    ),
+                    IconButton.filled(
+                      onPressed: () =>
+                          unawaited(_musicBotService.togglePlayPause()),
+                      style: IconButton.styleFrom(
+                        backgroundColor: ChatLineColors.orange,
+                        foregroundColor: ChatLineColors.onOrange,
+                      ),
+                      icon: Icon(
+                        _musicState.isPlaying
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                      ),
+                    ),
+                    IconButton(
+                      onPressed: () => unawaited(_musicBotService.next()),
+                      icon: const Icon(Icons.skip_next_rounded),
+                    ),
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // Kişiye özel bot ses seviyesi
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Text(
+              'BOT SES SEVİYESİ (SENİN)',
+              style: TextStyle(
+                color: ChatLineColors.textMuted,
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.6,
+              ),
+            ),
+            Text(
+              '%${(_musicLocalVolume * 100).round()}',
+              style: const TextStyle(
+                color: ChatLineColors.orangeSoft,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ],
+        ),
+        Slider(
+          min: 0,
+          max: 1,
+          value: _musicLocalVolume,
+          activeColor: ChatLineColors.orangeSoft,
+          inactiveColor: ChatLineColors.border,
+          onChanged: (v) {
+            setState(() => _musicLocalVolume = v);
+            unawaited(_musicBotService.setLocalVolume(v));
+          },
+        ),
+        const Divider(),
+        const SizedBox(height: 10),
+
+        // Şarkı / Radyo Ekle
+        const Text(
+          'PARÇA / RADYO EKLE',
+          style: TextStyle(
+            color: ChatLineColors.textMuted,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.6,
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _musicTitleController,
+          style: const TextStyle(
+            color: ChatLineColors.textPrimary,
+            fontSize: 12.5,
+          ),
+          decoration: const InputDecoration(
+            isDense: true,
+            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            hintText: 'Parça adı (isteğe bağlı)',
+          ),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _musicUrlController,
+          style: const TextStyle(
+            color: ChatLineColors.textPrimary,
+            fontSize: 12.5,
+          ),
+          decoration: const InputDecoration(
+            isDense: true,
+            contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            hintText: 'Doğrudan link (.mp3, .m4a, .m3u8)',
+          ),
+          onSubmitted: (_) => unawaited(_addMusicTrack()),
+        ),
+        const SizedBox(height: 8),
+        ElevatedButton.icon(
+          onPressed: () => unawaited(_addMusicTrack()),
+          style: ElevatedButton.styleFrom(
+            backgroundColor: ChatLineColors.orange,
+            foregroundColor: ChatLineColors.onOrange,
+            elevation: 0,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+            ),
+          ),
+          icon: const Icon(Icons.add_rounded, size: 18),
+          label: const Text(
+            'Sıraya Ekle',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
+        ),
+        const SizedBox(height: 14),
+
+        // Çalma Sırası
+        if (_musicState.queue.isNotEmpty) ...[
+          const Text(
+            'ÇALMA SIRASI',
+            style: TextStyle(
+              color: ChatLineColors.textMuted,
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.6,
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (var i = 0; i < _musicState.queue.length; i++)
+            Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              decoration: BoxDecoration(
+                color: i == _musicState.currentIndex
+                    ? ChatLineColors.orange.withValues(alpha: 0.14)
+                    : ChatLineColors.surfaceHover,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: i == _musicState.currentIndex
+                      ? ChatLineColors.orange.withValues(alpha: 0.5)
+                      : ChatLineColors.border,
+                ),
+              ),
+              child: ListTile(
+                dense: true,
+                onTap: () => unawaited(_musicBotService.selectTrack(i)),
+                title: Text(
+                  _musicState.queue[i].title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: ChatLineColors.textPrimary,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  _musicState.queue[i].addedBy,
+                  style: const TextStyle(
+                    color: ChatLineColors.textMuted,
+                    fontSize: 11,
+                  ),
+                ),
+                trailing: IconButton(
+                  icon: const Icon(
+                    Icons.delete_outline_rounded,
+                    size: 18,
+                    color: ChatLineColors.textMuted,
+                  ),
+                  onPressed: () => unawaited(_musicBotService.removeTrack(i)),
+                ),
+              ),
+            ),
+        ],
       ],
     );
   }
@@ -2456,6 +3307,8 @@ class _RoomScreenState extends State<RoomScreen>
                   if (deviceId == null) return;
                   setState(() => _selectedAudioInputId = deviceId);
                   unawaited(() async {
+                    final prefs = await SharedPreferences.getInstance();
+                    await prefs.setString(_prefMicDeviceKey, deviceId);
                     final ok = await _voiceService.setAudioInputDevice(deviceId);
                     if (ok) _showToast('Mikrofon değiştirildi');
                   }());
@@ -2463,6 +3316,112 @@ class _RoomScreenState extends State<RoomScreen>
               ),
             ),
           ),
+        const SizedBox(height: 18),
+        const Text(
+          'MİKROFON MODU',
+          style: TextStyle(
+            color: ChatLineColors.textMuted,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          children: [
+            ChoiceChip(
+              label: const Text('Sürekli Açık'),
+              selected: !_pttEnabled,
+              selectedColor: ChatLineColors.orange,
+              labelStyle: TextStyle(
+                color: !_pttEnabled
+                    ? ChatLineColors.onOrange
+                    : ChatLineColors.textPrimary,
+                fontWeight: FontWeight.w700,
+                fontSize: 12,
+              ),
+              onSelected: (_) => unawaited(_setPttEnabled(false)),
+            ),
+            ChoiceChip(
+              label: const Text('Bas-Konuş'),
+              selected: _pttEnabled,
+              selectedColor: ChatLineColors.orange,
+              labelStyle: TextStyle(
+                color: _pttEnabled
+                    ? ChatLineColors.onOrange
+                    : ChatLineColors.textPrimary,
+                fontWeight: FontWeight.w700,
+                fontSize: 12,
+              ),
+              onSelected: (_) => unawaited(_setPttEnabled(true)),
+            ),
+          ],
+        ),
+        if (_pttEnabled) ...[
+          const SizedBox(height: 10),
+          OutlinedButton.icon(
+            onPressed: () => setState(() => _isBindingPttKey = true),
+            icon: const Icon(Icons.keyboard_rounded, size: 17),
+            label: Text(
+              _isBindingPttKey
+                  ? 'Bir tuşa basın...'
+                  : 'Bas-Konuş Tuşu: $_pttKeyLabel (Değiştir)',
+            ),
+          ),
+        ],
+        const SizedBox(height: 6),
+        const Text(
+          'Kısayollar: Ctrl+M (Mikrofon) · Ctrl+D (Hoparlör)',
+          style: TextStyle(
+            color: ChatLineColors.textMuted,
+            fontSize: 11,
+          ),
+        ),
+        const SizedBox(height: 12),
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 2),
+          decoration: BoxDecoration(
+            color: ChatLineColors.surfaceHover,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: ChatLineColors.border),
+          ),
+          child: Column(
+            children: [
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                activeThumbColor: ChatLineColors.orange,
+                value: _noiseSuppression,
+                onChanged: (v) => unawaited(_setNoiseSuppression(v)),
+                title: const Text(
+                  'Gürültü Engelleme',
+                  style: TextStyle(
+                    color: ChatLineColors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const Divider(height: 1),
+              SwitchListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                activeThumbColor: ChatLineColors.orange,
+                value: _echoCancellation,
+                onChanged: (v) => unawaited(_setEchoCancellation(v)),
+                title: const Text(
+                  'Yankı Engelleme',
+                  style: TextStyle(
+                    color: ChatLineColors.textPrimary,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
         const SizedBox(height: 18),
         const Text(
           'HOPARLÖR / KULAKLIK SEÇİMİ',
@@ -2487,6 +3446,8 @@ class _RoomScreenState extends State<RoomScreen>
             onSelected: (deviceId) {
               setState(() => _selectedAudioOutputId = deviceId);
               unawaited(() async {
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setString(_prefOutDeviceKey, deviceId);
                 final ok = await _voiceService.setAudioOutputDevice(deviceId);
                 if (ok) _showToast('Ses çıkışı değiştirildi');
               }());
@@ -2516,11 +3477,55 @@ class _RoomScreenState extends State<RoomScreen>
             onSelected: (deviceId) {
               setState(() => _selectedVideoInputId = deviceId);
               unawaited(() async {
+                final prefs = await SharedPreferences.getInstance();
+                await prefs.setString(_prefCamDeviceKey, deviceId);
                 final ok = await _voiceService.setVideoInputDevice(deviceId);
                 if (ok) _showToast('Kamera değiştirildi');
               }());
             },
           ),
+        const SizedBox(height: 18),
+        const Text(
+          'KAMERA ODAĞI (16:9 KIRPMA)',
+          style: TextStyle(
+            color: ChatLineColors.textMuted,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Kamerada yalnızca seçtiğin tarafın görünmesi için odak alanı seç:',
+          style: TextStyle(
+            color: ChatLineColors.textMuted,
+            fontSize: 12,
+            height: 1.4,
+          ),
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final entry in const [
+              (_CameraCrop.left, 'Sol'),
+              (_CameraCrop.center, 'Orta'),
+              (_CameraCrop.right, 'Sağ'),
+            ])
+              ChoiceChip(
+                label: Text(entry.$2),
+                selected: _cameraCrop == entry.$1,
+                selectedColor: ChatLineColors.orange,
+                labelStyle: TextStyle(
+                  color: _cameraCrop == entry.$1
+                      ? ChatLineColors.onOrange
+                      : ChatLineColors.textPrimary,
+                  fontWeight: FontWeight.w700,
+                ),
+                onSelected: (_) => unawaited(_saveCameraCrop(entry.$1)),
+              ),
+          ],
+        ),
         const SizedBox(height: 20),
         const Divider(),
         const SizedBox(height: 14),
