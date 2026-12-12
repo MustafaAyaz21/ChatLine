@@ -146,6 +146,8 @@ class WebRtcVoiceService {
   bool _isScreenSharing = false;
   StreamQualityMode _qualityMode = StreamQualityMode.standard;
   String? _selectedMicDeviceId;
+  String? _selectedCameraDeviceId;
+  String? _selectedAudioOutputDeviceId;
   bool _disposed = false;
 
   Timer? _statsTimer;
@@ -161,6 +163,8 @@ class WebRtcVoiceService {
   StreamQualityMode get qualityMode => _qualityMode;
   bool get lowDataMode => _qualityMode == StreamQualityMode.low;
   String? get selectedMicDeviceId => _selectedMicDeviceId;
+  String? get selectedCameraDeviceId => _selectedCameraDeviceId;
+  String? get selectedAudioOutputDeviceId => _selectedAudioOutputDeviceId;
   int get peerCount => _sessions.length;
 
   String _pairKey(String a, String b) =>
@@ -371,6 +375,100 @@ class WebRtcVoiceService {
     } catch (_) {}
   }
 
+  /// Kullanılabilir kamera (`videoinput`) cihazlarını listeler.
+  Future<List<MediaDeviceInfo>> getVideoInputDevices() async {
+    try {
+      final devices = await navigator.mediaDevices.enumerateDevices();
+      return devices.where((d) => d.kind == 'videoinput').toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Kullanılabilir hoparlör / kulaklık (`audiooutput`) cihazlarını listeler.
+  Future<List<MediaDeviceInfo>> getAudioOutputDevices() async {
+    try {
+      final devices = await navigator.mediaDevices.enumerateDevices();
+      return devices.where((d) => d.kind == 'audiooutput').toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Ses çıkış (kulaklık / hoparlör) cihazını değiştirir.
+  Future<bool> setAudioOutputDevice(String deviceId) async {
+    if (_disposed) return false;
+    _selectedAudioOutputDeviceId = deviceId;
+    try {
+      await Helper.selectAudioOutput(deviceId);
+      return true;
+    } catch (e) {
+      onError?.call('Ses çıkışı değiştirilemedi: $e');
+      return false;
+    }
+  }
+
+  /// Seçili kamera cihazını değiştirir; kamera açıksa yayını kesmeden günceller.
+  Future<bool> setVideoInputDevice(String deviceId) async {
+    if (_disposed) return false;
+    _selectedCameraDeviceId = deviceId;
+
+    if (!_camEnabled) return true;
+
+    try {
+      final (idealW, idealH, idealFps) = switch (_qualityMode) {
+        StreamQualityMode.low => (640, 480, 15),
+        StreamQualityMode.standard => (1280, 720, 30),
+        StreamQualityMode.high => (1920, 1080, 30),
+      };
+
+      final newStream = await navigator.mediaDevices.getUserMedia({
+        'audio': false,
+        'video': {
+          'deviceId': {'exact': deviceId},
+          'width': {'ideal': idealW},
+          'height': {'ideal': idealH},
+          'frameRate': {'ideal': idealFps, 'max': 60},
+        },
+      });
+
+      final newTracks = newStream.getVideoTracks();
+      if (newTracks.isEmpty) {
+        await _disposeStream(newStream);
+        return false;
+      }
+
+      final newTrack = newTracks.first;
+      for (final session in _sessions.values) {
+        final sender = session.cameraSender;
+        if (sender != null) {
+          try {
+            await sender.replaceTrack(newTrack);
+          } catch (_) {}
+        }
+      }
+
+      final oldStream = _localCameraStream;
+      _localCameraStream = newStream;
+      onLocalCameraStreamChanged?.call(newStream);
+
+      if (oldStream != null) {
+        await _disposeStream(oldStream);
+      }
+
+      try {
+        await _rtdb.patch(
+          'rooms/$roomCode/participants/$localPeerId',
+          {'camStreamId': newStream.id},
+        );
+      } catch (_) {}
+      return true;
+    } catch (e) {
+      onError?.call('Kamera değiştirilemedi: $e');
+      return false;
+    }
+  }
+
   /// Kullanılabilir mikrofon (ses giriş) cihazlarını listeler.
   Future<List<MediaDeviceInfo>> getAudioInputDevices() async {
     try {
@@ -532,14 +630,20 @@ class WebRtcVoiceService {
         StreamQualityMode.high => (1920, 1080, 30),
       };
 
+      final videoConstraints = <String, dynamic>{
+        'width': <String, dynamic>{'ideal': idealW},
+        'height': <String, dynamic>{'ideal': idealH},
+        'frameRate': <String, dynamic>{'ideal': idealFps, 'max': 60},
+        if (_selectedCameraDeviceId != null &&
+            _selectedCameraDeviceId!.isNotEmpty)
+          'deviceId': {'exact': _selectedCameraDeviceId}
+        else
+          'facingMode': 'user',
+      };
+
       final stream = await navigator.mediaDevices.getUserMedia(<String, dynamic>{
         'audio': false,
-        'video': <String, dynamic>{
-          'facingMode': 'user',
-          'width': <String, dynamic>{'ideal': idealW},
-          'height': <String, dynamic>{'ideal': idealH},
-          'frameRate': <String, dynamic>{'ideal': idealFps, 'max': 60},
-        },
+        'video': videoConstraints,
       });
 
       if (_disposed) {

@@ -145,6 +145,10 @@ class _RoomScreenState extends State<RoomScreen>
   bool _renderersReady = false;
   List<MediaDeviceInfo> _audioInputs = const [];
   String? _selectedAudioInputId;
+  List<MediaDeviceInfo> _audioOutputs = const [];
+  String? _selectedAudioOutputId;
+  List<MediaDeviceInfo> _videoInputs = const [];
+  String? _selectedVideoInputId;
   String? _currentVersion;
   UpdateInfo? _availableUpdate;
 
@@ -876,13 +880,21 @@ class _RoomScreenState extends State<RoomScreen>
     _showToast(label);
   }
 
-  Future<void> _loadAudioInputDevices() async {
-    final devices = await _voiceService.getAudioInputDevices();
+  Future<void> _loadMediaDevices() async {
+    final audioIn = await _voiceService.getAudioInputDevices();
+    final audioOut = await _voiceService.getAudioOutputDevices();
+    final videoIn = await _voiceService.getVideoInputDevices();
     if (!mounted) return;
     setState(() {
-      _audioInputs = devices;
+      _audioInputs = audioIn;
       _selectedAudioInputId = _voiceService.selectedMicDeviceId ??
-          (devices.isNotEmpty ? devices.first.deviceId : null);
+          (audioIn.isNotEmpty ? audioIn.first.deviceId : null);
+      _audioOutputs = audioOut;
+      _selectedAudioOutputId = _voiceService.selectedAudioOutputDeviceId ??
+          (audioOut.isNotEmpty ? audioOut.first.deviceId : null);
+      _videoInputs = videoIn;
+      _selectedVideoInputId = _voiceService.selectedCameraDeviceId ??
+          (videoIn.isNotEmpty ? videoIn.first.deviceId : null);
     });
   }
 
@@ -963,7 +975,7 @@ class _RoomScreenState extends State<RoomScreen>
     final opening = _openDrawer == drawer ? _OpenDrawer.none : drawer;
     setState(() => _openDrawer = opening);
     if (opening == _OpenDrawer.settings) {
-      unawaited(_loadAudioInputDevices());
+      unawaited(_loadMediaDevices());
     }
     _resetAutoHideTimer();
   }
@@ -2451,6 +2463,64 @@ class _RoomScreenState extends State<RoomScreen>
               ),
             ),
           ),
+        const SizedBox(height: 18),
+        const Text(
+          'HOPARLÖR / KULAKLIK SEÇİMİ',
+          style: TextStyle(
+            color: ChatLineColors.textMuted,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (_audioOutputs.isEmpty)
+          const Text(
+            'Ses çıkış cihazı bulunamadı.',
+            style: TextStyle(color: ChatLineColors.textMuted, fontSize: 12),
+          )
+        else
+          _buildDeviceDropdown(
+            devices: _audioOutputs,
+            selectedId: _selectedAudioOutputId,
+            fallbackLabel: 'Ses Çıkışı',
+            onSelected: (deviceId) {
+              setState(() => _selectedAudioOutputId = deviceId);
+              unawaited(() async {
+                final ok = await _voiceService.setAudioOutputDevice(deviceId);
+                if (ok) _showToast('Ses çıkışı değiştirildi');
+              }());
+            },
+          ),
+        const SizedBox(height: 18),
+        const Text(
+          'KAMERA SEÇİMİ',
+          style: TextStyle(
+            color: ChatLineColors.textMuted,
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.7,
+          ),
+        ),
+        const SizedBox(height: 8),
+        if (_videoInputs.isEmpty)
+          const Text(
+            'Kamera cihazı bulunamadı.',
+            style: TextStyle(color: ChatLineColors.textMuted, fontSize: 12),
+          )
+        else
+          _buildDeviceDropdown(
+            devices: _videoInputs,
+            selectedId: _selectedVideoInputId,
+            fallbackLabel: 'Kamera',
+            onSelected: (deviceId) {
+              setState(() => _selectedVideoInputId = deviceId);
+              unawaited(() async {
+                final ok = await _voiceService.setVideoInputDevice(deviceId);
+                if (ok) _showToast('Kamera değiştirildi');
+              }());
+            },
+          ),
         const SizedBox(height: 20),
         const Divider(),
         const SizedBox(height: 14),
@@ -2505,6 +2575,48 @@ class _RoomScreenState extends State<RoomScreen>
           ),
         ),
       ],
+    );
+  }
+
+  Widget _buildDeviceDropdown({
+    required List<MediaDeviceInfo> devices,
+    required String? selectedId,
+    required String fallbackLabel,
+    required void Function(String deviceId) onSelected,
+  }) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: ChatLineColors.surfaceHover,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: ChatLineColors.border),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          isExpanded: true,
+          value: devices.any((d) => d.deviceId == selectedId)
+              ? selectedId
+              : devices.first.deviceId,
+          dropdownColor: ChatLineColors.surfaceCard,
+          style: const TextStyle(
+            color: ChatLineColors.textPrimary,
+            fontSize: 12.5,
+          ),
+          items: [
+            for (final device in devices)
+              DropdownMenuItem(
+                value: device.deviceId,
+                child: Text(
+                  device.label.isNotEmpty ? device.label : fallbackLabel,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+          onChanged: (deviceId) {
+            if (deviceId != null) onSelected(deviceId);
+          },
+        ),
+      ),
     );
   }
 
